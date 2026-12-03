@@ -343,6 +343,56 @@ fn box_t(n: &Node, o: V3, inv: V3, neg: [bool; 3], tlim: f32) -> Option<f32> {
     }
 }
 
+/// Ray parameter of a hit, two-sided (None if missed).
+#[inline]
+fn hit_t(o: V3, d: V3, t: &[V3; 3]) -> Option<f32> {
+    let (v0, e1, e2) = (t[0], t[1], t[2]);
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if det.abs() < 1e-20 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = sub(o, v0);
+    let u = dot(s, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, e1);
+    let v = dot(d, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = dot(e2, q) * inv;
+    (t > 0.0).then_some(t)
+}
+
+impl Bvh {
+    /// Every hit along the ray o + t d, t > 0 (unsorted).
+    pub fn hits(&self, o: V3, d: V3, out: &mut Vec<f32>) {
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let neg = [inv[0] < 0.0, inv[1] < 0.0, inv[2] < 0.0];
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let n = &self.nodes[ni as usize];
+            if box_t(n, o, inv, neg, f32::INFINITY).is_none() {
+                continue;
+            }
+            if n.count > 0 {
+                let f = n.left_first as usize;
+                for t in &self.tris[f..f + n.count as usize] {
+                    if let Some(h) = hit_t(o, d, t) {
+                        out.push(h);
+                    }
+                }
+            } else {
+                stack.push(n.left_first);
+                stack.push(n.left_first + 1);
+            }
+        }
+    }
+}
+
 /// Moller-Trumbore, two-sided, t > tiny.
 #[inline]
 fn hit_tri(o: V3, d: V3, t: &[V3; 3], tmax: f32) -> bool {

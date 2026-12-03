@@ -88,7 +88,7 @@ const fmt = (x, d = 0) => Number(x).toFixed(d);
 
 // ---------- settings ----------
 const WEIGHTS = ["w_part", "w_seam", "w_symmetry", "w_connector", "w_small", "w_structure"];
-const FIELDS = [...WEIGHTS, "size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon"];
+const FIELDS = [...WEIGHTS, "size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon", "hollow", "wall", "drain"];
 function saveSettings() {
   const o = {};
   for (const f of FIELDS) {
@@ -118,6 +118,12 @@ for (const w of WEIGHTS) $(w).addEventListener("input", showWeights);
 $("resetweights").addEventListener("click", () => {
   for (const w of WEIGHTS) $(w).value = defaults.search[w];
   showWeights();
+  saveSettings();
+});
+
+// hollow walls are too thin for pins: switch to lips
+$("hollow").addEventListener("change", () => {
+  if ($("hollow").checked && $("kind").value === "dowel") $("kind").value = "lip";
   saveSettings();
 });
 
@@ -182,6 +188,7 @@ function settingsJson() {
   const ji = parseInt($("jinfill").value), jw = parseInt($("jwalls").value);
   s.connectors.joint_infill_percent = ji >= 0 ? ji : null;
   s.connectors.joint_wall_loops = jw > 0 ? jw : null;
+  s.hollow = $("hollow").checked ? { wall_mm: parseFloat($("wall").value) || 2.5, voxel_mm: null, drain_mm: parseFloat($("drain").value) || 0, vent: true } : null;
   return s;
 }
 

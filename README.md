@@ -28,7 +28,8 @@ cargo run --release -p kakudai --features parallel -- split MODEL.stl --size 400
 Cuts are chosen by a Chopper-style beam search by default (`--fast` for even axis cuts).
 Connectors: dowel pins by default (`--connector plug|lip|none`, `--pin MM`); thin shells such as
 car bodies: `--shell` (lap joint lips, 100% infill and 4 walls at joints in the project 3MF),
-see `docs/SHELLS.md`.
+see `docs/SHELLS.md`. Resin: `--hollow MM` (drain and vent holes where a cavity stays closed),
+see `docs/M5.md`.
 Inputs: STL, OBJ, PLY, 3MF. Outputs: `parts/*.stl`, `plates/*.3mf`, `project.3mf` (Bambu Studio /
 OrcaSlicer, with a printer), `assembly.txt`, `report.json`, `settings.json`.
 

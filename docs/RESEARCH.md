@@ -246,7 +246,7 @@ connector placement), `parry3d` (Apache, queries), `meshopt` (MIT/Apache, simpli
 | M3 | Chopper-style beam search (129 normals + OBB axes, batched sections on a proxy mesh, 6 objectives), connector annealing optional | 7 to 10 days |
 | M4 | Web app with 3D preview, desktop app, CLI parity; draggable planes later | 5 days |
 | Later | Car shells: connector bosses or lap joints, 3MF infill-percent modifier volumes at joints | 5 to 7 days |
-| M5 | Resin: hollowing, drain holes (last, per user) | 5 to 7 days |
+| M5 | Resin: hollowing, drain holes (last, per user). Done 2026-12-03, docs/M5.md | 5 to 7 days |
 
 ## 10. Decisions
 - 2026-12-03: own repo `Scydact/kakudai`. Shared code: start with a one-time copy of the needed

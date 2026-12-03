@@ -29,6 +29,8 @@ split options:
   --joint-infill PCT   project 3MF: infill percent in a zone around each cut
   --joint-walls N      project 3MF: wall loops in that zone
   --shell              thin shells (car bodies): lip joints, 100% infill and 4 walls at joints
+  --hollow MM          resin: hollow to this wall thickness; closed cavities get drain and vent holes
+  --drain MM           drain hole diameter with --hollow (default 3.5, 0 = none)
   --no-coupon          do not write the fit-test coupon
   --fast               axis cuts at even spacing (no search)
   --beam N             beam width of the cut search (default 4; 1 = greedy)
@@ -106,6 +108,14 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--no-engrave" => s.connectors.engrave = false,
             "--joint-infill" => s.connectors.joint_infill_percent = Some(num(args.next(), "--joint-infill")? as u32),
             "--joint-walls" => s.connectors.joint_wall_loops = Some(num(args.next(), "--joint-walls")? as u32),
+            "--hollow" => {
+                let w = num(args.next(), "--hollow")?;
+                s.hollow = Some(kakudai_core::hollow::HollowSettings { wall_mm: w, ..s.hollow.clone().unwrap_or_default() });
+            }
+            "--drain" => {
+                let d = num(args.next(), "--drain")?;
+                s.hollow = Some(kakudai_core::hollow::HollowSettings { drain_mm: d, ..s.hollow.clone().unwrap_or_default() });
+            }
             "--shell" => {
                 s.connectors.kind = Kind::Lip;
                 s.connectors.joint_infill_percent = Some(100);

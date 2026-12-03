@@ -187,8 +187,17 @@ fn place_lips(sp: &Split, s: &ConnSettings) -> Placement {
         let sec = &sp.sections[ci];
         let p = cut.plane;
         for isl in sec.face.decompose() {
-            let hull = CrossSection::hull_cross_sections(std::slice::from_ref(&isl));
-            let inside = hull.difference(&isl);
+            // inside: a closed ring's holes (hollow statues, closed shells); an open
+            // strip's convex hull minus the wall. The hull rule on a ring would also
+            // take concave pockets outside the model (lips outside, Tested).
+            let polys = isl.to_polygons();
+            let signed = |p: &Vec<Vec2>| (0..p.len()).map(|i| p[i].x * p[(i + 1) % p.len()].y - p[(i + 1) % p.len()].x * p[i].y).sum::<f64>() / 2.0;
+            let holes: Polygons = polys.iter().filter(|p| signed(p) < 0.0).map(|p| p.iter().rev().copied().collect()).collect();
+            let inside = if holes.is_empty() {
+                CrossSection::hull_cross_sections(std::slice::from_ref(&isl)).difference(&isl)
+            } else {
+                CrossSection::new(holes)
+            };
             let mut band = isl.offset(w).intersection(&inside);
             for (h, lv) in &sec.levels {
                 if *h > 0.0 && *h <= l + 1e-9 {
@@ -561,8 +570,17 @@ pub fn geometry(sp: &Split, pl: &Placement, s: &ConnSettings) -> HashMap<usize, 
         let (lb, hb) = crate::cut::bbox(&lip.solid);
         for leaf in sp.leaves(c.below) {
             let piece = sp.clip_to_leaf(&lip.solid, c.below, leaf, 0.3);
-            if !piece.is_empty() && piece.volume() > 1e-3 {
-                ops.entry(leaf).or_default().add.push(piece);
+            if piece.is_empty() || piece.volume() <= 1e-3 {
+                continue;
+            }
+            // keep only pieces that overlap (fuse with) this part; a piece clipped into a
+            // part with no wall there would float as a separate body (Tested, hollow bunny)
+            let Some((_, part)) = sp.parts.iter().find(|(id, _)| *id == leaf) else { continue };
+            // per body: a lip piece can be several separate bands, some of them in no wall
+            for body in piece.decompose() {
+                if body.intersection(part).volume() > 0.5 {
+                    ops.entry(leaf).or_default().add.push(body);
+                }
             }
         }
         for leaf in sp.leaves(c.above) {

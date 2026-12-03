@@ -45,6 +45,9 @@ pub struct Settings {
     /// Areas painted as "do not cut here", in scaled model mm (after `up`,
     /// scaling and moving the model's min corner to the origin).
     pub protect: Vec<cut::Protect>,
+    /// Resin printing: hollow to a wall thickness, drain and vent holes in
+    /// parts whose cavity stays closed. None = solid.
+    pub hollow: Option<crate::hollow::HollowSettings>,
 }
 
 /// One planned cut: split node `parent` by the plane normal . p = d.
@@ -58,7 +61,7 @@ pub struct PlanCut {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default(), plan: None, up: "z".into(), protect: vec![] }
+        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default(), plan: None, up: "z".into(), protect: vec![], hollow: None }
     }
 }
 
@@ -126,6 +129,9 @@ pub struct Report {
     pub kernel: KernelReport,
     pub bed: BedInfo,
     pub search: Option<SearchReport>,
+    pub hollow: Option<crate::hollow::HollowReport>,
+    /// drain and vent holes: (part name, point on the cavity wall)
+    pub drain_holes: Vec<(String, [f64; 3])>,
     pub cuts: Vec<Cut>,
     pub connectors: Vec<Connector>,
     pub parts: Vec<PartInfo>,
@@ -299,6 +305,22 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         warnings.push("the mesh intersects itself; using the robust boolean engine (slower)".into());
     }
     clk.lap("import", log);
+    // resin: hollow before cutting, so cut parts are open shells
+    let mut solid = solid;
+    // the search plans on the solid outside (a hollow shell simplifies badly
+    // into a proxy); the plan is then applied to the hollow model
+    let search_solid = solid.man.clone();
+    let mut hollow_rep = None;
+    if let Some(hs) = &s.hollow {
+        let (cav, r) = crate::hollow::cavity(&mesh, hs);
+        log(format!("hollow: wall {} mm, voxel {:.2} mm, grid {:?}, cavity {:.0} cm3", crate::g(hs.wall_mm), r.voxel_mm, r.grid, r.cavity_mm3 / 1000.0));
+        match cav {
+            Some(c) => solid.man = solid.man.difference(&c),
+            None => warnings.push("hollow: the model is thinner than twice the wall everywhere; printed solid".into()),
+        }
+        hollow_rep = Some(r);
+        clk.lap("hollow", log);
+    }
     drop(mesh);
 
     // split
@@ -319,7 +341,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         p.iter().map(|c| (c.parent, cut::Plane::new(c.normal, c.d))).collect()
     } else if s.search.mode == Mode::Beam {
         let conn_d = cs.diameter_mm.unwrap_or(3.0);
-        let (plan, r) = search::search(&solid.man, split_bed, s.max_parts, &s.search, conn_d, cs.wall_mm, &s.protect, log);
+        let (plan, r) = search::search(&search_solid, split_bed, s.max_parts, &s.search, conn_d, cs.wall_mm, &s.protect, log);
         log(format!("search: {} cuts planned, score {:.3}, {} candidates scored, {} fully", plan.len(), r.score, r.candidates_scored, r.candidates_full));
         search_rep = Some(r);
         clk.lap("search", log);
@@ -376,9 +398,14 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     }
     let ops = connect::geometry(&sp, &pl, cs);
     let (eng, eng_warn) = connect::engravings(&sp, &pl, cs, &leaf_name);
-    warnings.extend(eng_warn);
+    if eng_warn.len() > 2 {
+        warnings.push(format!("{} parts have no cut face with room for an engraved name (thin walls); the plate files still name them", eng_warn.len()));
+    } else {
+        warnings.extend(eng_warn);
+    }
     log(format!("connectors: {} ({:?})", pl.connectors.len(), cs.kind));
     let mut parts: Vec<(usize, Mesh, usize)> = vec![];
+    let mut drain_holes: Vec<(String, [f64; 3])> = vec![];
     // joint modifier volumes per part, kept in the same coordinates as the part mesh
     let mut mods: Vec<Vec<Mesh>> = vec![];
     let mut rotated: std::collections::HashSet<usize> = Default::default();
@@ -398,11 +425,18 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
                 ));
             }
         }
+        if let Some(hs) = &s.hollow {
+            for (h, at) in crate::hollow::drain_holes(&m, hs) {
+                m = m.difference(&h);
+                drain_holes.push((leaf_name[id].clone(), at));
+            }
+        }
         if let Some(e) = eng.get(id) {
             m = m.difference(e);
         }
         // a part that only fits in its minimum-OBB frame is rotated into it for printing
         let mut mesh = cut::from_manifold(&m);
+        mesh.drop_tiny_pieces(5.0);
         assembled.push(mesh.clone());
         let mut pm: Vec<Mesh> = if cs.joint_infill_percent.is_some() || cs.joint_wall_loops.is_some() {
             connect::joint_modifiers(&sp, *id, &m, cs.joint_zone_mm).iter().map(cut::from_manifold).collect()
@@ -425,7 +459,8 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
             }
             rotated.insert(*id);
         }
-        parts.push((*id, mesh, m.decompose().len()));
+        let bodies = mesh.bodies();
+        parts.push((*id, mesh, bodies));
         mods.push(pm);
     }
     clk.lap("connectors", log);
@@ -578,6 +613,8 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         kernel: solid.report,
         bed: BedInfo { printer: printer.map(|p| p.name.clone()), usable_mm: usable, margin_mm: margin },
         search: search_rep,
+        hollow: hollow_rep,
+        drain_holes,
         cuts: sp.cuts.clone(),
         connectors: pl.connectors.clone(),
         parts: infos,
@@ -707,5 +744,30 @@ mod tests {
         println!("structure off: {free:.3} cuts {cf:?}; on: {held:.3} cuts {ch:?}");
         assert!(held < free - 0.1, "{free} -> {held}");
         assert!(ch.len() <= 3, "too many cuts to protect the stem: {ch:?}");
+    }
+
+    #[test]
+    fn hollow_resin_parts() {
+        use manifold_rust::manifold::Manifold;
+        // 80 mm ball fits the bed: one closed hollow part, so drain and vent holes
+        let ball = Manifold::sphere(40.0, 96);
+        let stl = cut::from_manifold(&ball).to_stl("ball");
+        let s = Settings { bed_mm: Some([200.0; 3]), hollow: Some(crate::hollow::HollowSettings::default()), ..Default::default() };
+        let out = run("ball.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+        let r = &out.report;
+        assert_eq!(r.parts.len(), 1);
+        assert_eq!(r.drain_holes.len(), 2, "{:?}", r.drain_holes);
+        let solid = 4.0 / 3.0 * std::f64::consts::PI * 40f64.powi(3);
+        assert!(r.parts[0].volume_mm3 < 0.25 * solid, "{} of {solid}", r.parts[0].volume_mm3);
+        // 200 mm ball on a 120 mm bed: cut parts are open shells, no holes needed
+        let big = Manifold::sphere(100.0, 96);
+        let stl = cut::from_manifold(&big).to_stl("big");
+        let s = Settings { bed_mm: Some([120.0; 3]), hollow: Some(crate::hollow::HollowSettings::default()), connectors: crate::connect::ConnSettings { kind: Kind::Lip, engrave: false, ..Default::default() }, ..Default::default() };
+        let out = run("big.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+        assert!(out.report.parts.len() > 1);
+        assert!(out.report.drain_holes.is_empty(), "{:?}", out.report.drain_holes);
+        for (n, b) in out.files.iter().filter(|(n, _)| n.ends_with(".stl") && n.starts_with("parts/")) {
+            assert_eq!(load::load_stl(b).pinched_edges(), 0, "{n}");
+        }
     }
 }

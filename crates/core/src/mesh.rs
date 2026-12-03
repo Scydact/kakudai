@@ -155,6 +155,72 @@ impl Mesh {
         n0 - self.t.len()
     }
 
+    /// Solid bodies: closed surface pieces with positive volume (voids inside a
+    /// body have negative volume and are not counted).
+    pub fn bodies(&self) -> usize {
+        self.piece_volumes().iter().filter(|v| **v > 0.0).count()
+    }
+
+    fn piece_volumes(&self) -> Vec<f64> {
+        let mut parent: Vec<usize> = (0..self.v.len()).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for t in &self.t {
+            let a = find(&mut parent, t[0] as usize);
+            for &j in &t[1..] {
+                let b = find(&mut parent, j as usize);
+                if a != b {
+                    parent[b] = a;
+                }
+            }
+        }
+        let mut vol: HashMap<usize, f64> = HashMap::new();
+        for t in &self.t {
+            let [a, b, c] = t.map(|i| d(self.v[i as usize]));
+            *vol.entry(find(&mut parent, t[0] as usize)).or_default() += dot(a, cross(b, c)) / 6.0;
+        }
+        vol.into_values().collect()
+    }
+
+    /// Remove closed surface pieces with |volume| under `min` mm3: slivers left
+    /// by booleans, and tiny closed voids (filled). Returns how many were removed.
+    pub fn drop_tiny_pieces(&mut self, min: f64) -> usize {
+        let n = self.v.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for t in &self.t {
+            let a = find(&mut parent, t[0] as usize);
+            for &j in &t[1..] {
+                let b = find(&mut parent, j as usize);
+                if a != b {
+                    parent[b] = a;
+                }
+            }
+        }
+        let mut vol: HashMap<usize, f64> = HashMap::new();
+        for t in &self.t {
+            let [a, b, c] = t.map(|i| d(self.v[i as usize]));
+            *vol.entry(find(&mut parent, t[0] as usize)).or_default() += dot(a, cross(b, c)) / 6.0;
+        }
+        let tiny: std::collections::HashSet<usize> = vol.iter().filter(|(_, v)| v.abs() < min).map(|(k, _)| *k).collect();
+        if tiny.is_empty() || tiny.len() == vol.len() {
+            return 0;
+        }
+        self.t.retain(|t| !tiny.contains(&find(&mut parent, t[0] as usize)));
+        tiny.len()
+    }
+
     /// Edges used by more than two faces (after merging vertices by position).
     pub fn pinched_edges(&self) -> usize {
         let mut c: HashMap<(u32, u32), u32> = HashMap::with_capacity(self.t.len() * 3 / 2);
