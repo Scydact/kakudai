@@ -4,6 +4,7 @@
 
 use crate::connect::{self, ConnSettings, Connector, Kind};
 use crate::cut::{self, Cut, KernelReport};
+use crate::search::{self, Mode, SearchReport, SearchSettings};
 use crate::load::{self, Format};
 use crate::mesh::Mesh;
 use crate::pack::pack_plates;
@@ -35,11 +36,12 @@ pub struct Settings {
     pub margin_mm: f64,
     pub max_parts: usize,
     pub connectors: ConnSettings,
+    pub search: SearchSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default() }
+        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default() }
     }
 }
 
@@ -83,7 +85,8 @@ pub struct BedInfo {
 pub struct PartInfo {
     pub name: String,
     pub node: usize,
-    /// rotation applied for printing: "none", "X90" (Y axis up) or "Y90" (X axis up)
+    /// rotation applied for printing: "none", "X90" (Y axis up) or "Y90" (X axis up);
+    /// "OBB..." when the part was first turned into its minimum bounding box frame
     pub orientation: &'static str,
     /// size in print orientation, mm
     pub size_mm: [f64; 3],
@@ -102,6 +105,7 @@ pub struct Report {
     pub repair: RepairReport,
     pub kernel: KernelReport,
     pub bed: BedInfo,
+    pub search: Option<SearchReport>,
     pub cuts: Vec<Cut>,
     pub connectors: Vec<Connector>,
     pub parts: Vec<PartInfo>,
@@ -255,7 +259,21 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     if split_bed.iter().any(|&x| x <= 0.0) {
         return Err("the bed is too small for the plugs".into());
     }
-    let sp = cut::split(&solid.man, split_bed, s.max_parts, &mut cut::AxisChooser, log)?;
+    let mut search_rep = None;
+    let plan = if s.search.mode == Mode::Beam {
+        let conn_d = cs.diameter_mm.unwrap_or(3.0);
+        let (plan, r) = search::search(&solid.man, split_bed, s.max_parts, &s.search, conn_d, cs.wall_mm, log);
+        log(format!("search: {} cuts planned, score {:.3}, {} candidates scored, {} fully", plan.len(), r.score, r.candidates_scored, r.candidates_full));
+        search_rep = Some(r);
+        clk.lap("search", log);
+        plan
+    } else {
+        vec![]
+    };
+    let sp = cut::split_plan(&solid.man, split_bed, s.max_parts, &plan, &mut cut::AxisChooser, log)?;
+    if sp.cuts.len() > plan.len() && !plan.is_empty() {
+        warnings.push(format!("{} extra axis cuts were needed after the planned ones (proxy and full mesh differ)", sp.cuts.len() - plan.len()));
+    }
     warnings.extend(sp.warnings.iter().cloned());
     clk.lap("split", log);
 
@@ -277,6 +295,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     warnings.extend(eng_warn);
     log(format!("connectors: {} ({:?})", pl.connectors.len(), cs.kind));
     let mut parts: Vec<(usize, Mesh, usize)> = vec![];
+    let mut rotated: std::collections::HashSet<usize> = Default::default();
     for &i in &order {
         let (id, m) = &sp.parts[i];
         let mut m = m.clone();
@@ -295,7 +314,19 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         if let Some(e) = eng.get(id) {
             m = m.difference(e);
         }
-        parts.push((*id, cut::from_manifold(&m), m.decompose().len()));
+        // a part that only fits in its minimum-OBB frame is rotated into it for printing
+        let mut mesh = cut::from_manifold(&m);
+        if !cut::fits(cut::size_of(&m), split_bed) && cut::fits_part(&m, split_bed) {
+            let ob = cut::part_obb(&m);
+            let a = ob.axes;
+            for v in mesh.v.iter_mut() {
+                let p = crate::mesh::d(*v);
+                *v = [0, 1, 2].map(|k| crate::mesh::dot(p, a[k]) as f32);
+            }
+            mesh.to_origin();
+            rotated.insert(*id);
+        }
+        parts.push((*id, mesh, m.decompose().len()));
     }
     clk.lap("connectors", log);
     let mut node_name: HashMap<usize, Vec<String>> = HashMap::new();
@@ -340,9 +371,18 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     // orient and pack
     let printed: Vec<(Mesh, &'static str)> = parts
         .iter()
-        .map(|(_, m, _)| {
+        .map(|(id, m, _)| {
             let o = choose_orientation(m.size(), fit_bed);
-            (orient(m, o), o)
+            let label = if rotated.contains(id) {
+                match o {
+                    "X90" => "OBB X90",
+                    "Y90" => "OBB Y90",
+                    _ => "OBB",
+                }
+            } else {
+                o
+            };
+            (orient(m, o), label)
         })
         .collect();
     let feet: Vec<(f64, f64)> = printed.iter().map(|(m, _)| {
@@ -420,6 +460,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         repair: rep,
         kernel: solid.report,
         bed: BedInfo { printer: printer.map(|p| p.name.clone()), usable_mm: usable, margin_mm: margin },
+        search: search_rep,
         cuts: sp.cuts.clone(),
         connectors: pl.connectors.clone(),
         parts: infos,

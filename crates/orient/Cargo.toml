@@ -1,0 +1,8 @@
+[package]
+name = "kakudai-orient"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Orientation helpers for 3D print splitting: candidate cut normals, minimum oriented bounding box, dominant plan rotation. No dependencies."
+
+[dependencies]

@@ -6,12 +6,14 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 font8x8 = "0.3.1"
+kakudai-orient = { path = "../orient" }
 manifold-rust = "0.19"
 miniz_oxide = "0.8"
+rayon = { version = "1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [features]
-parallel = ["manifold-rust/parallel"]
+parallel = ["manifold-rust/parallel", "dep:rayon"]

@@ -3,20 +3,24 @@
 Split large statue-like 3D models into printer-sized parts with connectors (pins, pegs), in Rust,
 for the browser (WASM), command line and desktop.
 
-Status: M1 (load, repair, scale, axis-only split, outputs). See `docs/RESEARCH.md`,
-`docs/M0_BENCHMARK.md` and `docs/M1.md`.
+Status: M3 (automatic cut search). See `docs/RESEARCH.md`, `docs/M0_BENCHMARK.md`, `docs/M1.md`,
+`docs/M2.md` (connectors), `docs/M3.md` (search) and `docs/ORIENT.md` (orientation crate).
 
 ## Use
 ```
 cargo run --release -p kakudai -- split MODEL.stl --size 400 --printer "Bambu Lab P1S"
 cargo run --release -p kakudai -- split MODEL.ply --units m --bed 220x220x250 -o out/
 cargo run --release -p kakudai -- printers bambu
+cargo run --release -p kakudai --features parallel -- split MODEL.stl --size 400   # multithreaded search
 ```
+Cuts are chosen by a Chopper-style beam search by default (`--fast` for even axis cuts).
+Connectors: dowel pins by default (`--connector plug|none`, `--pin MM`).
 Inputs: STL, OBJ, PLY, 3MF. Outputs: `parts/*.stl`, `plates/*.3mf`, `project.3mf` (Bambu Studio /
 OrcaSlicer, with a printer), `assembly.txt`, `report.json`, `settings.json`.
 
 Some modules are copied from [revit2print](https://github.com/Scydact/revit2print) (same author and
-license): STL reader, printer list, 3MF writer, ZIP writer, plate packing.
+license): STL reader, printer list, 3MF writer, ZIP writer, plate packing, BVH.
+`crates/orient` (no dependencies) is meant for reuse by revit2print.
 
 ## Benchmark
 ```

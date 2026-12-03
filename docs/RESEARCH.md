@@ -247,6 +247,9 @@ connector placement), `parry3d` (Apache, queries), `meshopt` (MIT/Apache, simpli
 - 2026-12-03: `manifold-rust` accepted as the kernel (M0). Engine chosen once per model from
   kakudai's own self-intersection scan (faster than Manifold's on clean meshes). See `docs/M1.md`.
 - 2026-12-03: `zip` crate (deflate via flate2 rust backend) added for 3MF input, per user.
+- 2026-12-03: M3 cut search implemented (`docs/M3.md`). Parts may print in their minimum-OBB frame.
+  Orientation helpers split into the dependency-free `kakudai-orient` crate for revit2print
+  (`docs/ORIENT.md`).
 
 ## Sources
 - Chopper paper (read in full): https://gfx.cs.princeton.edu/pubs/Luo_2012_CPM/chopper.pdf

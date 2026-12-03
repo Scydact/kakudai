@@ -178,6 +178,21 @@ pub fn fits(size: [f64; 3], bed: [f64; 3]) -> bool {
     (0..3).all(|k| s[k] <= b[k] + 1e-9)
 }
 
+/// Minimum oriented bounding box of a solid (from its convex hull's vertices).
+pub fn part_obb(m: &Manifold) -> kakudai_orient::Obb {
+    let h = Manifold::hull_manifolds(std::slice::from_ref(m));
+    let src = if h.is_empty() { m } else { &h };
+    let g = src.get_mesh_gl(0);
+    let np = g.num_prop as usize;
+    let pts: Vec<[f64; 3]> = g.vert_properties.chunks_exact(np).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]).collect();
+    kakudai_orient::min_obb_with(&pts, 4)
+}
+
+/// The part fits the bed upright-axis aligned or in its minimum-OBB frame.
+pub fn fits_part(m: &Manifold, bed: [f64; 3]) -> bool {
+    fits(size_of(m), bed) || kakudai_orient::fits(part_obb(m).size, bed)
+}
+
 /// How much the part misses the bed: max over sorted extents of extent/bed,
 /// with the axis that needs cutting and how many pieces it needs along it.
 pub fn overflow(size: [f64; 3], bed: [f64; 3]) -> (f64, usize, usize) {
@@ -280,16 +295,37 @@ impl Chooser for AxisChooser {
 /// Split `solid` until every part fits `bed` (already shrunk by any margin),
 /// always cutting the part that misses the bed the most. `log` gets one line per cut.
 pub fn split(solid: &Manifold, bed: [f64; 3], max_parts: usize, chooser: &mut dyn Chooser, log: &mut dyn FnMut(String)) -> Result<Split, String> {
+    split_plan(solid, bed, max_parts, &[], chooser, log)
+}
+
+/// Same, but first apply `plan` (parent node id, plane) in order, e.g. cuts
+/// found on a proxy mesh; parts that still miss the bed then go to `chooser`.
+pub fn split_plan(solid: &Manifold, bed: [f64; 3], max_parts: usize, plan: &[(usize, Plane)], chooser: &mut dyn Chooser, log: &mut dyn FnMut(String)) -> Result<Split, String> {
     let mut parts: Vec<(usize, Manifold)> = vec![(0, solid.clone())];
     let mut nodes = vec![Node { parent: None, cut: None }];
     let mut cuts = vec![];
     let mut secs = vec![];
     let mut warnings = vec![];
+    let mut plan_i = 0;
+    let mut fit_cache: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     loop {
+        if plan_i < plan.len() {
+            let (pid, plane) = plan[plan_i];
+            plan_i += 1;
+            let Some(i) = parts.iter().position(|(id, _)| *id == pid) else {
+                return Err(format!("planned cut {plan_i}: part {pid} not found"));
+            };
+            let (id, m) = parts.swap_remove(i);
+            let (b_id, a_id, below, above) = do_cut(&m, id, plane, &mut nodes, &mut cuts, &mut secs, log)?;
+            parts.push((b_id, below));
+            parts.push((a_id, above));
+            continue;
+        }
         let mut worst: Option<(usize, f64)> = None;
-        for (i, (_, m)) in parts.iter().enumerate() {
+        for (i, (id, m)) in parts.iter().enumerate() {
             let s = size_of(m);
-            if fits(s, bed) {
+            let ok = *fit_cache.entry(*id).or_insert_with(|| fits_part(m, bed));
+            if ok {
                 continue;
             }
             let (r, _, _) = overflow(s, bed);
@@ -303,19 +339,7 @@ pub fn split(solid: &Manifold, bed: [f64; 3], max_parts: usize, chooser: &mut dy
         }
         let (id, m) = parts.swap_remove(i);
         let plane = chooser.choose(&m, bed);
-        let (above, below) = m.split_by_plane(Vec3::new(plane.n[0], plane.n[1], plane.n[2]), plane.d);
-        let label = plane.label();
-        if below.is_empty() || above.is_empty() {
-            return Err(format!("cut {} ({label}) left an empty side (status {:?} / {:?})", cuts.len() + 1, below.status(), above.status()));
-        }
-        secs.push(sections(&m, &plane));
-        let (b_id, a_id) = (nodes.len(), nodes.len() + 1);
-        nodes[id].cut = Some(cuts.len());
-        nodes.push(Node { parent: Some(id), cut: None });
-        nodes.push(Node { parent: Some(id), cut: None });
-        let at = if label == "tilted" { format!("n ({:.3}, {:.3}, {:.3}) d {:.1}", plane.n[0], plane.n[1], plane.n[2], plane.d) } else { format!("{:.1} mm", plane.d) };
-        log(format!("cut {} {label} at {at}: {} + {} triangles", cuts.len() + 1, below.num_tri(), above.num_tri()));
-        cuts.push(Cut { index: cuts.len() + 1, axis: label, plane, parent: id, below: b_id, above: a_id });
+        let (b_id, a_id, below, above) = do_cut(&m, id, plane, &mut nodes, &mut cuts, &mut secs, log)?;
         parts.push((b_id, below));
         parts.push((a_id, above));
     }
@@ -325,6 +349,24 @@ pub fn split(solid: &Manifold, bed: [f64; 3], max_parts: usize, chooser: &mut dy
         }
     }
     Ok(Split { parts, cuts, nodes, sections: secs, warnings })
+}
+
+#[allow(clippy::type_complexity)]
+fn do_cut(m: &Manifold, id: usize, plane: Plane, nodes: &mut Vec<Node>, cuts: &mut Vec<Cut>, secs: &mut Vec<Sections>, log: &mut dyn FnMut(String)) -> Result<(usize, usize, Manifold, Manifold), String> {
+    let (above, below) = m.split_by_plane(Vec3::new(plane.n[0], plane.n[1], plane.n[2]), plane.d);
+    let label = plane.label();
+    if below.is_empty() || above.is_empty() {
+        return Err(format!("cut {} ({label}) left an empty side (status {:?} / {:?})", cuts.len() + 1, below.status(), above.status()));
+    }
+    secs.push(sections(m, &plane));
+    let (b_id, a_id) = (nodes.len(), nodes.len() + 1);
+    nodes[id].cut = Some(cuts.len());
+    nodes.push(Node { parent: Some(id), cut: None });
+    nodes.push(Node { parent: Some(id), cut: None });
+    let at = if label == "tilted" { format!("n ({:.3}, {:.3}, {:.3}) d {:.1}", plane.n[0], plane.n[1], plane.n[2], plane.d) } else { format!("{:.1} mm", plane.d) };
+    log(format!("cut {} {label} at {at}: {} + {} triangles", cuts.len() + 1, below.num_tri(), above.num_tri()));
+    cuts.push(Cut { index: cuts.len() + 1, axis: label, plane, parent: id, below: b_id, above: a_id });
+    Ok((b_id, a_id, below, above))
 }
 
 #[cfg(test)]
@@ -372,5 +414,24 @@ mod tests {
         let leaf = s.leaf_at(0, p);
         assert!(s.parts.iter().any(|(id, _)| *id == leaf));
         assert!(s.descends(leaf, c0.below));
+    }
+}
+
+#[cfg(test)]
+mod proxy_probe {
+    /// KAKUDAI_PROXY=model.stl cargo test --release -p kakudai-core proxy_probe -- --nocapture
+    #[test]
+    fn simplify_speed() {
+        let Ok(p) = std::env::var("KAKUDAI_PROXY") else { return };
+        let mut m = crate::load::load_stl(&std::fs::read(&p).unwrap());
+        let s = 400.0 / m.size().iter().cloned().fold(0.0, f64::max);
+        m.scale(s);
+        crate::repair::repair(&mut m);
+        let man = super::import(&m, false).unwrap().man;
+        for tol in [0.25, 0.5, 1.0, 2.0] {
+            let t = std::time::Instant::now();
+            let p = man.simplify(tol);
+            println!("tol {tol}: {} -> {} tris in {:?}, vol {:.4}", man.num_tri(), p.num_tri(), t.elapsed(), p.volume() / man.volume());
+        }
     }
 }

@@ -25,6 +25,8 @@ split options:
   --clearance MM       radial hole clearance (default 0.2)
   --no-engrave         do not engrave part names on cut faces
   --no-coupon          do not write the fit-test coupon
+  --fast               axis cuts at even spacing (no search)
+  --beam N             beam width of the cut search (default 4; 1 = greedy)
 ";
 
 fn main() {
@@ -96,6 +98,8 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--clearance" => s.connectors.clearance_mm = num(args.next(), "--clearance")?,
             "--no-engrave" => s.connectors.engrave = false,
             "--no-coupon" => s.connectors.coupon = false,
+            "--fast" => s.search.mode = kakudai_core::search::Mode::Axis,
+            "--beam" => s.search.beam_width = num(args.next(), "--beam")? as usize,
             x if x.starts_with('-') => return Err(format!("unknown option {x}")),
             x => input = Some(PathBuf::from(x)),
         }
@@ -110,6 +114,20 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let now = || t0.elapsed().as_secs_f64() * 1000.0;
     let name = input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let o = pipeline::run(&name, &bytes, &s, &now, &mut |l| eprintln!("{l}"))?;
+    // drop kakudai outputs of an earlier run that this run did not write
+    // (only our own file names: parts/Pnn.stl, plates/plate_nn.3mf, project*.3mf)
+    let new: std::collections::HashSet<&str> = o.files.iter().map(|(r, _)| r.as_str()).collect();
+    for (dir, pre, ext) in [("parts", "P", ".stl"), ("plates", "plate_", ".3mf"), ("", "project", ".3mf")] {
+        if let Ok(rd) = std::fs::read_dir(out.join(dir)) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                let rel = if dir.is_empty() { n.clone() } else { format!("{dir}/{n}") };
+                if n.starts_with(pre) && n.ends_with(ext) && !new.contains(rel.as_str()) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
     for (rel, data) in &o.files {
         let p = out.join(Path::new(rel));
         if let Some(d) = p.parent() {
