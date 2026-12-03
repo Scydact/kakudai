@@ -54,6 +54,10 @@ pub struct SearchSettings {
     /// penalty per part smaller than `small_frac` of the model volume
     /// (not in Chopper; stops thin wafers between close cuts, Inferred)
     pub w_small: f64,
+    /// Joint load under gravity (Z up): for the cut with the weakest joint,
+    /// weight carried above it / cut area, over the model size. A light
+    /// stand-in for Chopper's FEM stress term (Inferred). 0 = off.
+    pub w_structure: f64,
     pub small_frac: f64,
 }
 
@@ -74,6 +78,7 @@ impl Default for SearchSettings {
             fragility: true,
             t_c: 10.0,
             w_small: 0.3,
+            w_structure: 0.0,
             small_frac: 0.03,
         }
     }
@@ -261,6 +266,8 @@ struct Cand {
     util_a: f64,
     /// halves smaller than small_frac of the model (0, 1 or 2)
     small: f64,
+    /// joint load term of this cut (see w_structure)
+    stress: f64,
     seam: f64,
     /// estimated seam of the cuts the halves will still need (Chopper)
     fut: f64,
@@ -475,6 +482,14 @@ fn sweep(ctx: &Ctx, part: &Manifold, mesh: &Mesh, vis: &[f64], scored: &mut usiz
                 theta_a: ta,
                 util_b: util(vb, tb),
                 small: [vb, va].iter().filter(|&&v| v < s.small_frac * ctx.v_total).count() as f64,
+                // the +n side is on top when n points up; its weight rests on this cut face
+                stress: {
+                    let upper = if n[2] >= 0.0 { va } else { vb };
+                    // raw load (thin stem under a heavy cap: about 30), bounded to 0..1 so
+                    // avoiding a weak joint is worth about one extra part at weight 1
+                    let raw = n[2].abs() * upper / area[fi].max(1.0) / ctx.v_total.cbrt();
+                    raw / (raw + 10.0)
+                },
                 util_a: util(va, ta),
                 seam: seam_at.get(&fi).copied().unwrap_or(0.0) / ctx.diag,
                 fut: fut6(&b) + fut6(&a),
@@ -567,6 +582,8 @@ struct Tree {
     seam: f64,
     sym: f64,
     conn: f64,
+    /// worst joint load over the cuts made so far
+    stress: f64,
     score: f64,
 }
 
@@ -580,7 +597,7 @@ impl Tree {
         let util = self.parts.iter().map(|p| 1.0 - p.vol / (p.theta * ctx.v_print)).fold(0.0, f64::max);
         let fut: f64 = self.parts.iter().map(|p| p.fut).sum();
         let small = self.parts.iter().filter(|p| p.vol < s.small_frac * ctx.v_total).count() as f64;
-        self.score = s.w_part * part + s.w_util * util + s.w_connector * self.conn + s.w_seam * (self.seam + fut) + s.w_symmetry * self.sym + s.w_small * small;
+        self.score = s.w_part * part + s.w_util * util + s.w_connector * self.conn + s.w_seam * (self.seam + fut) + s.w_symmetry * self.sym + s.w_small * small + s.w_structure * self.stress;
     }
 }
 
@@ -761,7 +778,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
     ctx.mean_vis = if ctx.vis_val.is_empty() { 1.0 } else { ctx.vis_val.iter().sum::<f64>() / ctx.vis_val.len() as f64 };
     log(format!("search: proxy {} triangles, theta0 {}, symmetry {}", rep.proxy_triangles, ctx.theta0, if sym.is_some() { "found" } else { "none" }));
     let root = PartSt { id: 0, theta: ctx.theta0, vol: px.volume(), fits: crate::cut::fits_part(&px, bed), fut: ctx.part_future(&px), man: px, key: String::new() };
-    let mut t0 = Tree { parts: vec![root], plan: vec![], next_id: 1, seam: 0.0, sym: 0.0, conn: 0.0, score: 0.0 };
+    let mut t0 = Tree { parts: vec![root], plan: vec![], next_id: 1, seam: 0.0, sym: 0.0, conn: 0.0, stress: 0.0, score: 0.0 };
     t0.rescore(&ctx);
     let mut beam = vec![t0];
     // evaluation cache: part key -> ranked candidates
@@ -789,7 +806,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 }
                 let t_full = tick();
                 // cheap score in the context of this part alone
-                let cheap = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small;
+                let cheap = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small + s.w_structure * c.stress;
                 c.sort_by(|a, b| cheap(a).partial_cmp(&cheap(b)).unwrap());
                 // full terms for the best few, spread out
                 let mut full = vec![];
@@ -820,7 +837,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 full
             });
             let mut cands = cands.clone();
-            let approx = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small + s.w_connector * c.conn.unwrap_or(0.0);
+            let approx = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small + s.w_structure * c.stress + s.w_connector * c.conn.unwrap_or(0.0);
             cands.sort_by(|a, b| approx(a).partial_cmp(&approx(b)).unwrap());
             // diverse set to expand (Chopper's pruning, applied before the splits)
             let mut pick: Vec<Cand> = vec![];
@@ -853,6 +870,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 nt.seam += c.seam;
                 nt.sym += c.sym;
                 nt.conn += c.conn.unwrap_or(0.0);
+                nt.stress = nt.stress.max(c.stress);
                 nt.rescore(&ctx);
                 vec![nt]
             };
@@ -898,6 +916,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
             rep.terms.insert("connector".into(), b.conn);
             rep.terms.insert("seam".into(), b.seam);
             rep.terms.insert("symmetry".into(), b.sym);
+            rep.terms.insert("structure".into(), b.stress);
             (b.plan, rep)
         }
         None => (vec![], rep),

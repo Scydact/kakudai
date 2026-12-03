@@ -112,6 +112,9 @@ pub struct PartInfo {
     /// separate solid bodies in this part (a cut through two ears gives 2)
     pub bodies: usize,
     pub plate: usize,
+    /// rough PLA use and print time (see `estimate`); slice for real numbers
+    pub filament_g: f64,
+    pub print_hours: f64,
 }
 
 #[derive(Serialize)]
@@ -170,6 +173,26 @@ pub fn resolve_bed(s: &Settings) -> Result<(Option<&'static Printer>, [f64; 3], 
 }
 
 /// Rotate for printing: none, X90 (old Y becomes up) or Y90 (old X becomes up).
+/// Rough filament (g, PLA 1.24 g/cm3) and print time (h) for a part as printed:
+/// walls of EST_SHELL_MM over the surface (capped at the volume) printed at
+/// EST_WALL_MM3_S, EST_INFILL of the rest at EST_INFILL_MM3_S, plus EST_LAYER_S
+/// per 0.2 mm layer. Constants from two OrcaSlicer 2.5.3 slices (car shell on
+/// an A1 mini, bunny part on a P1S; docs/M4.md). Inferred.
+pub fn estimate(m: &Mesh) -> (f64, f64) {
+    let vol = m.volume().abs();
+    let shell = (m.area() * EST_SHELL_MM).min(vol);
+    let infill = (vol - shell) * EST_INFILL;
+    let grams = (shell + infill) * 1.24e-3;
+    let layers = m.size()[2] / 0.2;
+    let hours = (shell / EST_WALL_MM3_S + infill / EST_INFILL_MM3_S + layers * EST_LAYER_S) / 3600.0;
+    (grams, hours)
+}
+pub const EST_SHELL_MM: f64 = 0.84;
+pub const EST_INFILL: f64 = 0.15;
+pub const EST_WALL_MM3_S: f64 = 7.0;
+pub const EST_INFILL_MM3_S: f64 = 20.0;
+pub const EST_LAYER_S: f64 = 4.0;
+
 /// `x` turned and moved exactly like `orient(m, o)` moves `m`.
 fn orient_like(m: &Mesh, x: &Mesh, o: &str) -> Mesh {
     let f = |p: [f32; 3]| match o {
@@ -484,7 +507,8 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     let mut infos = vec![];
     for (i, ((id, _, bodies), (m, o))) in parts.iter().zip(&printed).enumerate() {
         files.push((format!("parts/{}.stl", names[i]), m.to_stl(&format!("kakudai {}", names[i]))));
-        infos.push(PartInfo { name: names[i].clone(), node: *id, orientation: o, size_mm: m.size(), volume_mm3: m.volume(), triangles: m.t.len(), bodies: *bodies, plate: place[i].0 });
+        let (filament_g, print_hours) = estimate(m);
+        infos.push(PartInfo { name: names[i].clone(), node: *id, orientation: o, size_mm: m.size(), volume_mm3: m.volume(), triangles: m.t.len(), bodies: *bodies, plate: place[i].0, filament_g, print_hours });
         let pe = m.pinched_edges();
         if pe > 0 {
             warnings.push(format!("{}: {pe} edges where surfaces touch (non-manifold in the STL); slicers usually repair this", names[i]));
@@ -536,7 +560,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     let mut asm = String::new();
     let _ = writeln!(asm, "kakudai assembly: {stem}, {} parts, {} cuts\n", parts.len(), sp.cuts.len());
     for (i, p) in infos.iter().enumerate() {
-        let _ = writeln!(asm, "{}  {:.0} x {:.0} x {:.0} mm  plate {}{}", p.name, p.size_mm[0], p.size_mm[1], p.size_mm[2], p.plate, if infos[i].bodies > 1 { format!("  ({} bodies)", p.bodies) } else { String::new() });
+        let _ = writeln!(asm, "{}  {:.0} x {:.0} x {:.0} mm  plate {}  about {:.0} g, {:.1} h{}", p.name, p.size_mm[0], p.size_mm[1], p.size_mm[2], p.plate, p.filament_g, p.print_hours, if infos[i].bodies > 1 { format!("  ({} bodies)", p.bodies) } else { String::new() });
     }
     asm.push('\n');
     for a in &assembly {
@@ -660,5 +684,28 @@ mod tests {
         assert_eq!(out.report.parts.len(), 2);
         let c = out.report.cuts[0].plane;
         assert!(c.dist([20.0, 40.0, 215.0]).abs() < 6.0, "{c:?}");
+    }
+
+    #[test]
+    fn structure_term_protects_thin_stem() {
+        use manifold_rust::linalg::Vec3;
+        use manifold_rust::manifold::Manifold;
+        // stem r 15 x 320 mm, cap r 110 on top; bed 250 high: one cut needed somewhere in z
+        let stem = Manifold::cylinder(320.0, 15.0, 15.0, 48).translate(Vec3::new(110.0, 110.0, 0.0));
+        let cap = Manifold::sphere(110.0, 96).scale(Vec3::new(1.0, 1.0, 0.6)).translate(Vec3::new(110.0, 110.0, 360.0));
+        let m = stem.union(&cap);
+        let stl = cut::from_manifold(&m).to_stl("mushroom");
+        let run_with = |w: f64| {
+            let mut s = Settings { bed_mm: Some([254.0, 254.0, 252.0]), ..Default::default() };
+            s.search.w_structure = w;
+            let out = run("m.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+            let sr = out.report.search.unwrap();
+            (sr.terms["structure"], out.report.cuts.iter().map(|c| c.plane.d).collect::<Vec<_>>())
+        };
+        let (free, cf) = run_with(0.0);
+        let (held, ch) = run_with(1.0);
+        println!("structure off: {free:.3} cuts {cf:?}; on: {held:.3} cuts {ch:?}");
+        assert!(held < free - 0.1, "{free} -> {held}");
+        assert!(ch.len() <= 3, "too many cuts to protect the stem: {ch:?}");
     }
 }

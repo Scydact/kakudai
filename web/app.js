@@ -52,6 +52,7 @@ function onReady(m) {
   }
   $("printer").placeholder = defaultPrinter;
   restoreSettings();
+  showWeights();
   updateBedInfo();
   status(`Ready (${m.mode}). Drop an STL, OBJ, PLY or 3MF anywhere, or open one.`);
   log(`WASM: ${m.mode}`);
@@ -85,7 +86,8 @@ function setBusy(b, text) {
 const fmt = (x, d = 0) => Number(x).toFixed(d);
 
 // ---------- settings ----------
-const FIELDS = ["size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon"];
+const WEIGHTS = ["w_part", "w_seam", "w_symmetry", "w_connector", "w_small", "w_structure"];
+const FIELDS = [...WEIGHTS, "size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon"];
 function saveSettings() {
   const o = {};
   for (const f of FIELDS) {
@@ -107,6 +109,17 @@ function restoreSettings() {
   }
   $("bedrow").hidden = !$("custombed").checked;
 }
+// search weights: show values, reset to the Rust defaults
+function showWeights() {
+  for (const w of WEIGHTS) $(w).nextElementSibling.textContent = (+$(w).value).toFixed(2);
+}
+for (const w of WEIGHTS) $(w).addEventListener("input", showWeights);
+$("resetweights").addEventListener("click", () => {
+  for (const w of WEIGHTS) $(w).value = defaults.search[w];
+  showWeights();
+  saveSettings();
+});
+
 // thin-shell preset: lips, and 100% infill with 4 walls around the joints
 $("shell").addEventListener("change", () => {
   if ($("shell").checked) {
@@ -159,6 +172,7 @@ function settingsJson() {
   s.margin_mm = parseFloat($("margin").value) || 0;
   s.search.mode = $("mode").value;
   s.search.beam_width = Math.max(1, parseInt($("beam").value) || 4);
+  for (const w of WEIGHTS) s.search[w] = parseFloat($(w).value);
   s.connectors.kind = $("kind").value;
   s.connectors.diameter_mm = $("pin").value ? parseFloat($("pin").value) : null;
   s.connectors.clearance_mm = parseFloat($("clearance").value) || 0;
@@ -764,14 +778,15 @@ function showReport(rep, seconds) {
   rep.parts.forEach((p, i) => {
     const tr = document.createElement("tr");
     const col = "#" + COLORS[i % COLORS.length].toString(16).padStart(6, "0");
-    tr.innerHTML = `<td><span class="swatch" style="background:${col}"></span>${p.name}</td><td>${fmt(p.size_mm[0])} x ${fmt(p.size_mm[1])} x ${fmt(p.size_mm[2])}</td><td>plate ${p.plate}</td>`;
+    tr.innerHTML = `<td><span class="swatch" style="background:${col}"></span>${p.name}</td><td>${fmt(p.size_mm[0])} x ${fmt(p.size_mm[1])} x ${fmt(p.size_mm[2])}</td><td>plate ${p.plate}</td><td title="rough estimate; slice for real numbers">${fmt(p.filament_g)} g, ${fmt(p.print_hours, 1)} h</td>`;
     tr.title = `${p.triangles.toLocaleString()} triangles, ${fmt(p.volume_mm3 / 1000, 0)} cm³, orientation ${p.orientation}${p.bodies > 1 ? `, ${p.bodies} bodies` : ""}`;
     tr.addEventListener("click", () => select(i));
     tb.appendChild(tr);
   });
   const pins = rep.connectors.length;
   const kind = rep.connectors[0] ? { plug: "pegs", lip: "lips", dowel: "pins" }[rep.connectors[0].kind] || "connectors" : "connectors";
-  $("summary").textContent = `${rep.parts.length} parts on ${rep.plates} plate(s), ${rep.cuts.length} cuts, ${pins} ${kind}. ${fmt(seconds, 1)} s.`;
+  const g = rep.parts.reduce((a, p) => a + p.filament_g, 0), h = rep.parts.reduce((a, p) => a + p.print_hours, 0);
+  $("summary").textContent = `${rep.parts.length} parts on ${rep.plates} plate(s), ${rep.cuts.length} cuts, ${pins} ${kind}. About ${fmt(g)} g of PLA, ${fmt(h, 0)} h of printing (rough, 15% infill). Split in ${fmt(seconds, 1)} s.`;
   const as = $("assembly");
   as.innerHTML = "";
   for (const a of rep.assembly) {
