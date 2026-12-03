@@ -118,7 +118,7 @@ seams); one connector type and size per model; users want more control (suggeste
 | Connector pattern and size | "Chopper places connectors, according to a user-provided pattern" | Type, size or auto, clearance |
 | Suggestions, user decides the plane | Conclusion: Chopper "could interactively provide suggestions for cutting planes ... the user would be responsible for the final cutting plane" | **Cut editor**: move or tilt any suggested cut, re-split with your cuts |
 
-Possible next steps from the paper: an "encourage" brush (negative weight), texture-edge seams, a
+Done since: the "cut here" brush (negative weight). Possible next steps: texture-edge seams, a
 structural (stress) term with the up axis as gravity, and suggestions shown while dragging.
 
 ## 3. Connectors

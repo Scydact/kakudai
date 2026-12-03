@@ -98,7 +98,8 @@
       <label class="check"><input id="showbed" type="checkbox" checked> Print volume</label>
       <button id="fit" class="ghost small">Reset view</button>
       <span class="sep"></span>
-      <button id="brush" class="small" title="Paint areas the cuts should avoid (B)">Protect brush</button>
+      <button id="brush" class="small" title="Paint on the model (B). Avoid: cuts stay away. Prefer: cuts go there.">Brush</button>
+      <select id="brushmode" title="What the paint means"><option value="avoid">Avoid cutting here</option><option value="prefer">Cut here</option></select>
       <label>Size <input id="brushsize" type="range" min="4" max="80" step="1" value="20"></label>
       <button id="clearpaint" class="ghost small" disabled>Clear</button>
     </div>

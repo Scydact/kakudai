@@ -137,4 +137,5 @@ input[type=checkbox] { padding: 0; }
 .menulist .hint { margin: 0; }
 #viewbar .sep { width: 1px; align-self: stretch; background: var(--line); }
 button.on { background: #d6453d; border-color: #d6453d; color: #fff; }
+#brushmode { padding: 2px 4px; font-size: 12px; }
 #view.painting canvas { cursor: crosshair; }

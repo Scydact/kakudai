@@ -280,8 +280,10 @@ pub trait Chooser {
     fn choose(&mut self, part: &Manifold, bed: [f64; 3]) -> Plane;
 }
 
-/// An area the user painted as "do not cut here": a sphere on the surface
-/// (scaled model mm). Cost at a point: weight x (1 - distance / radius).
+/// An area the user painted: a sphere on the surface (scaled model mm). Cost
+/// per mm of seam at a point: weight x (1 - distance / radius). Positive
+/// weight = "do not cut here" (default 10); negative = "cut here" (e.g. -3,
+/// cheaper than any unpainted seam, whose cost is its visibility, 0 to 1).
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Protect {
     pub center: [f64; 3],
@@ -452,6 +454,14 @@ mod tests {
             assert!((l[0] - 1.5).abs() < 1e-9 && (l[1] + 2.0).abs() < 1e-9 && (l[2] - 0.5).abs() < 1e-9);
         }
         assert_eq!(Plane::axis(0, 0.0).frame(), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn axis_cut_moves_into_preferred_zone() {
+        let bar = Manifold::cube(Vec3::new(40.0, 40.0, 450.0), false);
+        let z = Protect { center: [20.0, 40.0, 240.0], radius: 15.0, weight: -3.0 };
+        let p = AxisChooser { protect: vec![z] }.choose(&bar, [250.0; 3]);
+        assert!((p.d - 240.0).abs() < 1.0, "{p:?}");
     }
 
     #[test]

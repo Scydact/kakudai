@@ -301,7 +301,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     for (ci, c) in sp.cuts.iter().enumerate() {
         // a cut whose face runs through a painted area
         let face = sp.sections[ci].face.to_polygons();
-        for z in &s.protect {
+        for z in s.protect.iter().filter(|z| z.weight > 0.0) {
             let h = c.plane.dist(z.center);
             if h.abs() < 0.6 * z.radius {
                 let l = c.plane.local(z.center);
@@ -600,5 +600,20 @@ mod tests {
         let c = out.report.cuts[0].plane;
         assert!(c.dist(zone.center).abs() >= 0.6 * zone.radius, "{c:?} vs {zone:?}");
         assert!(!out.report.warnings.iter().any(|w| w.contains("protected")), "{:?}", out.report.warnings);
+    }
+
+    #[test]
+    fn search_follows_preferred_zone() {
+        use manifold_rust::linalg::Vec3;
+        use manifold_rust::manifold::Manifold;
+        let bar = Manifold::cube(Vec3::new(40.0, 40.0, 450.0), false);
+        let stl = cut::from_manifold(&bar).to_stl("bar");
+        // bed allows the cut anywhere in [198, 252]; prefer 215 (off the middle)
+        let zone = cut::Protect { center: [20.0, 40.0, 215.0], radius: 12.0, weight: -3.0 };
+        let s = Settings { bed_mm: Some([254.0, 254.0, 252.0]), protect: vec![zone], ..Default::default() };
+        let out = run("bar.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+        assert_eq!(out.report.parts.len(), 2);
+        let c = out.report.cuts[0].plane;
+        assert!(c.dist([20.0, 40.0, 215.0]).abs() < 6.0, "{c:?}");
     }
 }

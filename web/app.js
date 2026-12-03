@@ -135,7 +135,7 @@ function settingsJson() {
   s.size_mm = size > 0 ? size : null;
   s.units = $("units").value || null;
   s.up = $("up").value || "z";
-  s.protect = paint.map((p) => ({ center: p.c, radius: p.r, weight: 10 }));
+  s.protect = paint.map((p) => ({ center: p.c, radius: p.r, weight: p.w }));
   if ($("custombed").checked) {
     s.bed_mm = [+$("bedw").value, +$("bedd").value, +$("bedh").value];
     s.printer = null;
@@ -671,15 +671,20 @@ addEventListener("keydown", (e) => {
 
 // ---------- protect brush (Chopper: user-painted seam penalty) ----------
 // Painted spots are spheres in model mm; the search avoids cutting through them.
-let paint = []; // {c: [x, y, z], r}
+let paint = []; // {c: [x, y, z], r, w}: w 10 = avoid, -3 = prefer
 let brushOn = false;
 let painting = false;
-const paintMat = new THREE.MeshBasicMaterial({ color: 0xd6453d, transparent: true, opacity: 0.45, depthWrite: false });
-function addPaint(p, r) {
+const paintMats = {
+  avoid: new THREE.MeshBasicMaterial({ color: 0xd6453d, transparent: true, opacity: 0.45, depthWrite: false }),
+  prefer: new THREE.MeshBasicMaterial({ color: 0x2fae5b, transparent: true, opacity: 0.45, depthWrite: false }),
+};
+function addPaint(p, r, mode) {
+  mode = mode || $("brushmode").value;
+  const w = mode === "prefer" ? -3 : 10;
   const last = paint[paint.length - 1];
-  if (last && Math.hypot(p.x - last.c[0], p.y - last.c[1], p.z - last.c[2]) < r * 0.4) return;
-  paint.push({ c: [p.x, p.y, p.z], r });
-  const s = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 12), paintMat);
+  if (last && last.w === w && Math.hypot(p.x - last.c[0], p.y - last.c[1], p.z - last.c[2]) < r * 0.4) return;
+  paint.push({ c: [p.x, p.y, p.z], r, w });
+  const s = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 12), paintMats[mode]);
   s.position.copy(p);
   groups.paint.add(s);
   $("clearpaint").disabled = false;
@@ -730,7 +735,8 @@ addEventListener("pointerup", () => {
   if (painting) {
     painting = false;
     controls.enabled = true;
-    status(`${paint.length} painted spot(s): the next split avoids cutting through them.`);
+    const nAvoid = paint.filter((p) => p.w > 0).length;
+    status(`Painted: ${nAvoid} avoid, ${paint.length - nAvoid} prefer. The next split follows them.`);
   }
 });
 
@@ -889,4 +895,4 @@ addEventListener("keydown", (e) => {
 });
 
 // for automated checks (scene contents without WebGL)
-window.kakudai = { scene, groups, camera, editedPlane, cuts: () => cutsState, buildPlan, select: (i) => select(i), addPaint: (x, y, z, r) => addPaint(new THREE.Vector3(x, y, z), r), paint: () => paint, report: () => result && result.report };
+window.kakudai = { scene, groups, camera, editedPlane, cuts: () => cutsState, buildPlan, select: (i) => select(i), addPaint: (x, y, z, r, mode) => addPaint(new THREE.Vector3(x, y, z), r, mode), paint: () => paint, report: () => result && result.report };
