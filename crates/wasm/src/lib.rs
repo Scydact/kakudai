@@ -7,6 +7,22 @@ use kakudai_core::pipeline::{self, Output, Settings};
 use kakudai_core::zip::ZipWriter;
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "threads")]
+pub use wasm_bindgen_rayon::init_thread_pool;
+
+/// Worker threads available to the pipeline (1 in the single-thread build).
+#[wasm_bindgen]
+pub fn threads() -> usize {
+    #[cfg(feature = "threads")]
+    {
+        rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "threads"))]
+    {
+        1
+    }
+}
+
 /// Printer presets for the picker: [{name, model, vendor, bed: [w, d, h]}].
 #[wasm_bindgen]
 pub fn printers_json() -> String {

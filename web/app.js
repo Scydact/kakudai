@@ -50,7 +50,8 @@ function onReady(m) {
   $("printer").placeholder = defaultPrinter;
   restoreSettings();
   updateBedInfo();
-  status("Ready. Drop an STL, OBJ, PLY or 3MF anywhere, or open one.");
+  status(`Ready (${m.mode}). Drop an STL, OBJ, PLY or 3MF anywhere, or open one.`);
+  log(`WASM: ${m.mode}`);
   const q = new URLSearchParams(location.search).get("model");
   if (q) loadUrl(q);
 }

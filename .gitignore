@@ -4,4 +4,6 @@ target/
 *.3mf
 /bench-out/
 /web/pkg/
+/web/pkg-st/
+/web/pkg-mt/
 /web/models

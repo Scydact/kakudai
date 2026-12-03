@@ -3,7 +3,23 @@
 // Messages out: {ready, printers, defaults, defaultPrinter} | {loaded, info, positions, indices}
 //               | {log} | {done, report, parts: [{positions, indices}]} | {zip} | {error}
 
-import init, * as k from "./pkg/kakudai_wasm.js";
+// Threaded build when the page is cross-origin isolated (SharedArrayBuffer), else single thread.
+let k = null;
+let mode = "";
+async function load() {
+  const mt = self.crossOriginIsolated;
+  try {
+    k = await import(mt ? "./pkg-mt/kakudai_wasm.js" : "./pkg-st/kakudai_wasm.js");
+    await k.default();
+    if (mt) await k.initThreadPool(navigator.hardwareConcurrency);
+  } catch (e) {
+    if (!mt) throw e;
+    // threads failed (old browser): fall back to the single-thread build
+    k = await import("./pkg-st/kakudai_wasm.js");
+    await k.default();
+  }
+  mode = k.threads() > 1 ? `${k.threads()} threads` : "single thread";
+}
 
 let job = null;
 let model = null; // {name, bytes}
@@ -14,11 +30,11 @@ self.onmessage = async (ev) => {
   const p = ev.data;
   try {
     if (!job) {
-      await init();
+      await load();
       job = new k.Job();
     }
     if (p.cmd === "init") {
-      post({ ready: true, printers: JSON.parse(k.printers_json()), defaults: JSON.parse(k.default_settings()), defaultPrinter: k.default_printer() });
+      post({ ready: true, mode, printers: JSON.parse(k.printers_json()), defaults: JSON.parse(k.default_settings()), defaultPrinter: k.default_printer() });
     } else if (p.cmd === "load" || p.cmd === "example") {
       const name = p.cmd === "example" ? "example.stl" : p.name;
       const bytes = p.cmd === "example" ? k.example_stl() : new Uint8Array(p.bytes);

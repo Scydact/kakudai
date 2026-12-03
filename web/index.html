@@ -108,6 +108,18 @@
     </section>
   </aside>
 </main>
+<script>
+// WASM threads need cross-origin isolation. Hosts without COOP/COEP headers
+// (GitHub Pages) get them from coi-sw.js; the page reloads once to pick it up.
+if (!self.crossOriginIsolated && "serviceWorker" in navigator && self.isSecureContext) {
+  navigator.serviceWorker.register("coi-sw.js").then(() => navigator.serviceWorker.ready).then(() => {
+    if (!navigator.serviceWorker.controller && !sessionStorage.getItem("coi-reloaded")) {
+      sessionStorage.setItem("coi-reloaded", "1");
+      location.reload();
+    }
+  }).catch(() => {});
+}
+</script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
