@@ -119,7 +119,9 @@
 // (GitHub Pages) get them from coi-sw.js; the page reloads once to pick it up.
 if (!self.crossOriginIsolated && "serviceWorker" in navigator && self.isSecureContext) {
   navigator.serviceWorker.register("coi-sw.js").then(() => navigator.serviceWorker.ready).then(() => {
-    if (!navigator.serviceWorker.controller && !sessionStorage.getItem("coi-reloaded")) {
+    // reload while still not isolated (the worker may already control the page via
+    // clients.claim(), but this document was loaded without the headers); once only
+    if (!self.crossOriginIsolated && !sessionStorage.getItem("coi-reloaded")) {
       sessionStorage.setItem("coi-reloaded", "1");
       location.reload();
     }
