@@ -283,10 +283,15 @@ pub fn drain_holes(part: &Manifold, s: &HollowSettings) -> Vec<(Manifold, [f64; 
     for (ci, c) in comps.iter().enumerate() {
         let (lo, hi) = boxes[ci];
         let enclosed = boxes.iter().enumerate().any(|(j, (l2, h2))| j != ci && (0..3).all(|k| l2[k] < lo[k] - 1e-6 && h2[k] > hi[k] + 1e-6));
-        // only real cavities: tiny closed pockets (e.g. between a lip and a curved
-        // wall, under a millimetre) are not drained
+        // only real cavities: small closed pockets (e.g. between a lip and a curved
+        // wall, Tested: up to about 10 x 6 x 5 mm) are not drained
         let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
-        if !enclosed || diag < 4.0 * s.drain_mm {
+        // enclosed volume of this inner surface (it faces inward, so its signed volume is negative)
+        let vol: f64 = -c.iter().map(|&f| {
+            let [a, b, cc] = m.t[f].map(|i| crate::mesh::d(m.v[i as usize]));
+            crate::mesh::dot(a, crate::mesh::cross(b, cc)) / 6.0
+        }).sum::<f64>();
+        if !enclosed || diag < 4.0 * s.drain_mm || vol < 1000.0 {
             continue;
         }
         // lowest and highest vertex of the cavity wall
