@@ -117,6 +117,13 @@ input[type=checkbox] { padding: 0; }
 .cut.sel { border-color: var(--accent); }
 .cut .head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; cursor: pointer; }
 .cut .edited { color: var(--accent); }
+.cut .head .title { flex: 1; }
+.cut .head .state { margin: 0 6px; }
+.cut .tools { display: flex; gap: 2px; }
+.cut .tools button { padding: 1px 6px; font-size: 11px; }
+.cut .tools button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.cut.gone { opacity: 0.45; }
+.cut.gone input { pointer-events: none; }
 .cut label { flex-direction: row; align-items: center; gap: 6px; margin: 2px 0; font-size: 12px; }
 .cut label span { width: 52px; color: var(--muted); }
 .cut label output { width: 52px; text-align: right; font-variant-numeric: tabular-nums; }

@@ -904,6 +904,27 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
     }
 }
 
+/// Chooser that runs the beam search on one part and takes the first cut of
+/// its best plan; falls back to the axis chooser when the search finds none.
+/// Used to finish parts that user-given cuts left too big for the bed.
+pub struct SearchChooser {
+    pub settings: SearchSettings,
+    pub conn_d: f64,
+    pub wall: f64,
+    pub protect: Vec<crate::cut::Protect>,
+    pub max_parts: usize,
+}
+
+impl crate::cut::Chooser for SearchChooser {
+    fn choose(&mut self, part: &Manifold, bed: [f64; 3]) -> Plane {
+        let (plan, _) = search(part, bed, self.max_parts, &self.settings, self.conn_d, self.wall, &self.protect, &mut |_| {});
+        match plan.first() {
+            Some((_, p)) => *p,
+            None => crate::cut::AxisChooser { protect: self.protect.clone() }.choose(part, bed),
+        }
+    }
+}
+
 /// Union of manifolds (helper for tests).
 #[allow(dead_code)]
 fn union_all(v: &[Manifold]) -> Manifold {

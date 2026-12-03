@@ -4,6 +4,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { TransformControls } from "three/addons/controls/TransformControls.js";
 
 const $ = (id) => document.getElementById(id);
 const COLORS = [0xe65a46, 0x468cdc, 0x5ab45a, 0xdcaa32, 0xa064c8, 0x3cbebe, 0xf082aa, 0x826e50, 0x78a028, 0x5a5aaa];
@@ -399,6 +400,8 @@ function select(i) {
     pm.mesh.material.depthWrite = on;
   });
   document.querySelectorAll("#parts tr").forEach((tr, j) => tr.classList.toggle("sel", j === selected));
+  $("addcut").disabled = !result || selected < 0 || busy;
+  $("addcut").textContent = selected >= 0 && result ? `Add a cut to ${result.report.parts[selected].name}` : "Add a cut (select a part)";
 }
 // click a part in the view
 const ray = new THREE.Raycaster();
@@ -413,9 +416,24 @@ renderer?.domElement.addEventListener("pointerup", (e) => {
 });
 
 // ---------- cut editor ----------
-// edits[k] = {off (mm along the new normal), a, b (tilt degrees about the plane's two in-plane axes)}
-let edits = [];
+// One entry per cut (suggested ones first, then cuts added here):
+// {n0, p0: base plane (normal, pivot), off: mm along the normal, a, b: tilt degrees
+//  about the base plane's two in-plane axes, deleted, isNew, partNode, label}
+// The plane mesh with the same index in groups.planes shows the current plane.
+let cutsState = [];
 let editing = -1;
+const RAD_SNAP = Math.PI / 180; // 1 degree steps
+const tcontrols = renderer ? new TransformControls(camera, renderer.domElement) : null;
+if (tcontrols) {
+  tcontrols.setSpace("local");
+  tcontrols.setSize(0.8);
+  tcontrols.setTranslationSnap(0.5);
+  tcontrols.setRotationSnap(RAD_SNAP);
+  tcontrols.addEventListener("dragging-changed", (e) => { controls.enabled = !e.value; });
+  tcontrols.addEventListener("objectChange", () => { if (editing >= 0) fromMesh(editing); });
+  scene.add(tcontrols);
+}
+const RAD = Math.PI / 180;
 function frameOf(n) {
   const r = Math.abs(n.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
   const u = r.clone().sub(n.clone().multiplyScalar(r.dot(n))).normalize();
@@ -423,84 +441,232 @@ function frameOf(n) {
   return [u, v];
 }
 function editedPlane(k) {
-  const pl = groups.planes.children[k];
-  const { n0, p0 } = pl.userData;
-  const e = edits[k] || { off: 0, a: 0, b: 0 };
-  const [u, v] = frameOf(n0);
-  const n = n0.clone().addScaledVector(u, Math.tan((e.a * Math.PI) / 180)).addScaledVector(v, Math.tan((e.b * Math.PI) / 180)).normalize();
-  const p = p0.clone().addScaledVector(n, e.off);
-  return { n, p, d: n.dot(p) };
+  const st = cutsState[k];
+  const [u, v] = frameOf(st.n0);
+  const n = st.n0.clone().addScaledVector(u, Math.tan(st.a * RAD)).addScaledVector(v, Math.tan(st.b * RAD)).normalize();
+  const d = n.dot(st.p0) + st.off;
+  return { n, d, p: st.p0.clone().addScaledVector(n, st.off) };
 }
-function updatePlane(k) {
+function toMesh(k) {
   const pl = groups.planes.children[k];
   const { n, p } = editedPlane(k);
   pl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
   pl.position.copy(p);
 }
-function isEdited(e) {
-  return e && (e.off !== 0 || e.a !== 0 || e.b !== 0);
+// the drag handle moved the plane: back to (off, a, b)
+function fromMesh(k) {
+  const st = cutsState[k];
+  const pl = groups.planes.children[k];
+  const n = new THREE.Vector3(0, 0, 1).applyQuaternion(pl.quaternion).normalize();
+  const [u, v] = frameOf(st.n0);
+  const c = n.dot(st.n0);
+  if (c < 0.2) return; // tilted too far: ignore
+  st.a = Math.atan(n.dot(u) / c) / RAD;
+  st.b = Math.atan(n.dot(v) / c) / RAD;
+  st.off = n.dot(pl.position) - n.dot(st.p0);
+  syncCard(k);
 }
-function buildCutEditor(rep) {
-  edits = rep.cuts.map(() => ({ off: 0, a: 0, b: 0 }));
-  editing = -1;
-  const box = $("cuts");
-  box.innerHTML = "";
-  rep.cuts.forEach((c, k) => {
-    const div = document.createElement("div");
-    div.className = "cut";
-    const label = c.axis === "tilted" ? "tilted" : `${c.axis} = ${fmt(c.plane.d, 1)} mm`;
-    div.innerHTML = `<div class="head"><span>Cut ${c.index}: ${label}</span><span class="state"></span></div>
+function isEdited(st) {
+  return st.isNew || st.deleted || Math.abs(st.off) > 1e-6 || Math.abs(st.a) > 1e-6 || Math.abs(st.b) > 1e-6;
+}
+function planeMesh(n, p) {
+  const size = new THREE.Vector3();
+  modelBox.getSize(size);
+  const r = size.length() * 0.35;
+  const pl = new THREE.Mesh(new THREE.PlaneGeometry(r * 2, r * 2), new THREE.MeshBasicMaterial({ color: 0x2f6fde, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false }));
+  pl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+  pl.position.copy(p);
+  return pl;
+}
+function cardHtml(st) {
+  return `<div class="head"><span class="title">${st.label}</span><span class="state"></span>
+      <span class="tools"><button class="ghost small" data-m="translate" title="Drag the plane along its normal in the view">Move</button><button class="ghost small" data-m="rotate" title="Tilt the plane in the view">Tilt</button><button class="ghost small del" title="Remove this cut (and the cuts made after it inside its parts)">✕</button></span></div>
       <label><span>Move</span><input type="range" min="-60" max="60" step="0.5" value="0" data-k="off"><output>0 mm</output></label>
       <label><span>Tilt A</span><input type="range" min="-30" max="30" step="1" value="0" data-k="a"><output>0°</output></label>
       <label><span>Tilt B</span><input type="range" min="-30" max="30" step="1" value="0" data-k="b"><output>0°</output></label>`;
-    div.querySelector(".head").addEventListener("click", () => focusCut(k));
-    for (const inp of div.querySelectorAll("input")) {
-      inp.addEventListener("input", () => {
-        const key = inp.dataset.k;
-        edits[k][key] = +inp.value;
-        inp.nextElementSibling.textContent = key === "off" ? `${inp.value} mm` : `${inp.value}°`;
-        div.querySelector(".state").textContent = isEdited(edits[k]) ? "edited" : "";
-        div.querySelector(".state").className = "state" + (isEdited(edits[k]) ? " edited" : "");
-        focusCut(k, true);
-        updatePlane(k);
-        const any = edits.some(isEdited);
-        $("resplit").disabled = busy || !any;
-        $("resetcuts").disabled = busy || !any;
-      });
+}
+function syncCard(k) {
+  const st = cutsState[k];
+  const div = $("cuts").children[k];
+  if (!div) return;
+  for (const inp of div.querySelectorAll("input")) {
+    const key = inp.dataset.k;
+    const val = st[key];
+    if (val < +inp.min) inp.min = Math.floor(val);
+    if (val > +inp.max) inp.max = Math.ceil(val);
+    inp.value = val;
+    inp.nextElementSibling.textContent = key === "off" ? `${fmt(val, 1)} mm` : `${fmt(val, 0)}°`;
+  }
+  refreshStates();
+}
+// cuts removed with a deleted ancestor
+function removedSet() {
+  const rep = result.report;
+  const gone = new Set();
+  const goneNodes = new Set();
+  rep.cuts.forEach((c, k) => {
+    if (cutsState[k].deleted || goneNodes.has(c.parent)) {
+      gone.add(k);
+      goneNodes.add(c.below);
+      goneNodes.add(c.above);
     }
-    box.appendChild(div);
   });
-  $("resplit").disabled = true;
-  $("resetcuts").disabled = true;
+  cutsState.forEach((st, k) => { if (st.isNew && (st.deleted || goneNodes.has(st.partNode))) gone.add(k); });
+  return gone;
+}
+function refreshStates() {
+  if (!result) return;
+  const gone = removedSet();
+  cutsState.forEach((st, k) => {
+    const div = $("cuts").children[k];
+    const e = div.querySelector(".state");
+    const txt = st.deleted ? "removed" : gone.has(k) ? "removed with a parent cut" : st.isNew ? "new" : isEdited(st) ? "edited" : "";
+    e.textContent = txt;
+    e.className = "state" + (txt ? " edited" : "");
+    div.classList.toggle("gone", gone.has(k));
+    groups.planes.children[k].visible = !gone.has(k);
+  });
+  const any = cutsState.some(isEdited);
+  $("resplit").disabled = busy || !any;
+  $("resetcuts").disabled = busy || !any;
+}
+function addCard(k) {
+  const st = cutsState[k];
+  const div = document.createElement("div");
+  div.className = "cut";
+  div.innerHTML = cardHtml(st);
+  div.querySelector(".title").addEventListener("click", () => focusCut(k));
+  div.querySelector(".del").addEventListener("click", () => {
+    st.deleted = !st.deleted;
+    if (st.deleted && editing === k) focusCut(-1);
+    refreshStates();
+  });
+  for (const b of div.querySelectorAll("[data-m]")) b.addEventListener("click", () => { focusCut(k, true); tcMode(b.dataset.m); });
+  for (const inp of div.querySelectorAll("input")) {
+    inp.addEventListener("input", () => {
+      st[inp.dataset.k] = +inp.value;
+      inp.nextElementSibling.textContent = inp.dataset.k === "off" ? `${inp.value} mm` : `${inp.value}°`;
+      focusCut(k, true);
+      toMesh(k);
+      refreshStates();
+    });
+  }
+  $("cuts").appendChild(div);
+}
+function buildCutEditor(rep) {
+  cutsState = rep.cuts.map((c, k) => {
+    const pl = groups.planes.children[k];
+    const label = `Cut ${c.index}: ${c.axis === "tilted" ? "tilted" : `${c.axis} = ${fmt(c.plane.d, 1)} mm`}`;
+    return { n0: pl.userData.n0.clone(), p0: pl.userData.p0.clone(), off: 0, a: 0, b: 0, deleted: false, isNew: false, label };
+  });
+  focusCut(-1);
+  $("cuts").innerHTML = "";
+  cutsState.forEach((_, k) => addCard(k));
+  refreshStates();
+  $("addcut").disabled = true;
+}
+function tcMode(m) {
+  if (!tcontrols) return;
+  tcontrols.setMode(m);
+  // move only along the normal (local Z); tilt only about the in-plane axes
+  tcontrols.showX = m === "rotate";
+  tcontrols.showY = m === "rotate";
+  tcontrols.showZ = m === "translate";
+  document.querySelectorAll("#cuts .cut").forEach((d, j) => {
+    for (const b of d.querySelectorAll("[data-m]")) b.classList.toggle("on", j === editing && b.dataset.m === m);
+  });
 }
 function focusCut(k, keep) {
   editing = keep || editing !== k ? k : -1;
+  if (editing >= 0 && cutsState[editing] && cutsState[editing].deleted) editing = -1;
   document.querySelectorAll("#cuts .cut").forEach((d, j) => d.classList.toggle("sel", j === editing));
   groups.planes.children.forEach((pl, j) => { pl.material.opacity = j === editing ? 0.38 : 0.12; });
   if (editing >= 0 && +$("explode").value !== 0) {
     $("explode").value = 0;
     applyExplode();
   }
+  if (tcontrols) {
+    if (editing >= 0) {
+      tcontrols.attach(groups.planes.children[editing]);
+      tcMode(tcontrols.mode || "translate");
+    } else tcontrols.detach();
+  }
   applyToggles();
 }
-$("resetcuts").addEventListener("click", () => {
-  if (result) buildCutEditor(result.report);
-  groups.planes.children.forEach((_, k) => updatePlane(k));
-  focusCut(-1);
+// add a cut to the selected part: through its centre, across its longest side
+$("addcut").addEventListener("click", () => {
+  if (!result || selected < 0) return;
+  const part = result.report.parts[selected];
+  const box = new THREE.Box3().setFromObject(partMeshes[selected].mesh);
+  box.translate(partMeshes[selected].mesh.position.clone().negate());
+  const size = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(c);
+  const ax = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+  const n = new THREE.Vector3(ax === 0 ? 1 : 0, ax === 1 ? 1 : 0, ax === 2 ? 1 : 0);
+  cutsState.push({ n0: n, p0: c, off: 0, a: 0, b: 0, deleted: false, isNew: true, partNode: part.node, label: `New cut in ${part.name}` });
+  const pl = planeMesh(n, c);
+  groups.planes.add(pl);
+  addCard(cutsState.length - 1);
+  focusCut(cutsState.length - 1, true);
+  refreshStates();
 });
+$("resetcuts").addEventListener("click", () => {
+  if (!result) return;
+  // drop added planes, restore the rest
+  while (groups.planes.children.length > result.report.cuts.length) {
+    const pl = groups.planes.children[groups.planes.children.length - 1];
+    groups.planes.remove(pl);
+    pl.geometry.dispose();
+  }
+  buildCutEditor(result.report);
+  groups.planes.children.forEach((_, k) => toMesh(k));
+});
+// The plan for the pipeline: kept cuts in order with node ids renumbered
+// (a removed cut takes the cuts inside its parts with it), then added cuts.
+function buildPlan() {
+  const rep = result.report;
+  const gone = removedSet();
+  const map = new Map([[0, 0]]);
+  let next = 1;
+  const plan = [];
+  const planeOf = (k) => {
+    const { n, d } = editedPlane(k);
+    return { normal: [n.x, n.y, n.z], d };
+  };
+  rep.cuts.forEach((c, k) => {
+    if (gone.has(k)) return;
+    plan.push({ parent: map.get(c.parent), ...(isEdited(cutsState[k]) ? planeOf(k) : { normal: c.plane.n, d: c.plane.d }) });
+    map.set(c.below, next);
+    map.set(c.above, next + 1);
+    next += 2;
+  });
+  // leaves keep their node unless renumbered above; a leaf of a removed cut maps to nothing
+  cutsState.forEach((st, k) => {
+    if (!st.isNew || gone.has(k)) return;
+    const parent = map.get(st.partNode);
+    if (parent === undefined) return;
+    plan.push({ parent, ...planeOf(k) });
+    // a second added cut on the same part would need the new halves; keep one per part
+    map.delete(st.partNode);
+    next += 2;
+  });
+  return plan;
+}
 $("resplit").addEventListener("click", () => {
   if (!result || busy) return;
   const s = settingsJson();
-  s.plan = result.report.cuts.map((c, k) => {
-    if (!isEdited(edits[k])) return { parent: c.parent, normal: c.plane.n, d: c.plane.d };
-    const { n, d } = editedPlane(k);
-    return { parent: c.parent, normal: [n.x, n.y, n.z], d };
-  });
+  s.plan = buildPlan();
   $("log").textContent = "";
   select(-1);
-  setBusy(true, "Re-splitting with your cuts…");
-  status("Re-splitting " + loaded.name + " with your cuts…");
+  focusCut(-1);
+  setBusy(true, "Splitting with your cuts…");
+  status("Splitting " + loaded.name + " with your cuts…");
   worker.postMessage({ cmd: "split", settings: s });
+});
+addEventListener("keydown", (e) => {
+  if (e.key === "Escape") focusCut(-1);
 });
 
 // ---------- protect brush (Chopper: user-painted seam penalty) ----------
@@ -723,4 +889,4 @@ addEventListener("keydown", (e) => {
 });
 
 // for automated checks (scene contents without WebGL)
-window.kakudai = { scene, groups, camera, editedPlane, edits: () => edits, addPaint: (x, y, z, r) => addPaint(new THREE.Vector3(x, y, z), r), paint: () => paint, report: () => result && result.report };
+window.kakudai = { scene, groups, camera, editedPlane, cuts: () => cutsState, buildPlan, select: (i) => select(i), addPaint: (x, y, z, r) => addPaint(new THREE.Vector3(x, y, z), r), paint: () => paint, report: () => result && result.report };

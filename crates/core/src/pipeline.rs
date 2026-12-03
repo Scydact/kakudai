@@ -293,7 +293,11 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     } else {
         vec![]
     };
-    let sp = cut::split_plan(&solid.man, split_bed, s.max_parts, &plan, &mut cut::AxisChooser { protect: s.protect.clone() }, log)?;
+    // parts that still miss the bed after planned cuts: searched cuts in search mode, else axis cuts
+    let mut axis = cut::AxisChooser { protect: s.protect.clone() };
+    let mut searched = search::SearchChooser { settings: s.search.clone(), conn_d: cs.diameter_mm.unwrap_or(3.0), wall: cs.wall_mm, protect: s.protect.clone(), max_parts: s.max_parts };
+    let chooser: &mut dyn cut::Chooser = if s.search.mode == Mode::Beam { &mut searched } else { &mut axis };
+    let sp = cut::split_plan(&solid.man, split_bed, s.max_parts, &plan, chooser, log)?;
     for (ci, c) in sp.cuts.iter().enumerate() {
         // a cut whose face runs through a painted area
         let face = sp.sections[ci].face.to_polygons();
@@ -311,7 +315,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     if sp.cuts.len() > plan.len() && !plan.is_empty() {
         let n = sp.cuts.len() - plan.len();
         warnings.push(if s.plan.is_some() {
-            format!("the given cuts left parts too big for the bed; {n} axis cut(s) were added")
+            format!("the given cuts left parts too big for the bed; {n} cut(s) were added")
         } else {
             format!("{n} extra axis cut(s) were needed after the planned ones (proxy and full mesh differ)")
         });
