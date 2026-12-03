@@ -86,10 +86,13 @@ input[type=checkbox] { padding: 0; }
 #canvas { position: absolute; inset: 0; }
 #canvas canvas { display: block; }
 #viewbar {
-  position: absolute; left: 12px; bottom: 12px; display: flex; gap: 14px; align-items: center;
+  position: absolute; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px;
+  right: 12px; flex-wrap: wrap; row-gap: 6px; width: max-content; max-width: calc(100% - 24px);
 }
-#viewbar label { margin: 0; flex-direction: row; align-items: center; gap: 6px; }
+#viewbar label { margin: 0; flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; }
+#viewbar button { white-space: nowrap; }
+#viewbar input[type=range] { width: 80px; }
 #drop {
   position: absolute; inset: 12px; border: 3px dashed var(--accent); border-radius: 12px;
   display: flex; align-items: center; justify-content: center; font-size: 20px; color: var(--accent);
@@ -119,3 +122,6 @@ input[type=checkbox] { padding: 0; }
 .cut label output { width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
 .cut input[type=range] { flex: 1; }
 .btnrow { display: flex; gap: 6px; margin-top: 6px; }
+#viewbar .sep { width: 1px; align-self: stretch; background: var(--line); }
+button.on { background: #d6453d; border-color: #d6453d; color: #fff; }
+#view.painting canvas { cursor: crosshair; }

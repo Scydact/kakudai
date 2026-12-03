@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn pins_in_bar_cuts() {
         let bar = Manifold::cube(Vec3::new(600.0, 40.0, 40.0), false);
-        let sp = cut::split(&bar, [250.0; 3], 50, &mut AxisChooser, &mut |_| {}).unwrap();
+        let sp = cut::split(&bar, [250.0; 3], 50, &mut AxisChooser::default(), &mut |_| {}).unwrap();
         let s = ConnSettings::default();
         let pl = place(&sp, &s);
         assert!(pl.warnings.is_empty(), "{:?}", pl.warnings);
@@ -655,7 +655,7 @@ mod tests {
     fn thin_section_falls_back() {
         // 6 mm square rod: 5 and 4 mm pins leave no wall; 3 mm fits once
         let rod = Manifold::cube(Vec3::new(6.0, 6.0, 400.0), false);
-        let sp = cut::split(&rod, [250.0; 3], 50, &mut AxisChooser, &mut |_| {}).unwrap();
+        let sp = cut::split(&rod, [250.0; 3], 50, &mut AxisChooser::default(), &mut |_| {}).unwrap();
         let pl = place(&sp, &ConnSettings::default());
         assert!(!pl.connectors.is_empty());
         assert!(pl.connectors.iter().all(|k| k.diameter_mm == 3.0), "{:?}", pl.connectors);
@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn engraves_names() {
         let bar = Manifold::cube(Vec3::new(400.0, 60.0, 60.0), false);
-        let sp = cut::split(&bar, [250.0; 3], 50, &mut AxisChooser, &mut |_| {}).unwrap();
+        let sp = cut::split(&bar, [250.0; 3], 50, &mut AxisChooser::default(), &mut |_| {}).unwrap();
         let s = ConnSettings::default();
         let pl = place(&sp, &s);
         let names: HashMap<usize, String> = sp.parts.iter().enumerate().map(|(i, (id, _))| (*id, format!("P{:02}", i + 1))).collect();

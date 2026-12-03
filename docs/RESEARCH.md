@@ -109,6 +109,18 @@ seams); one connector type and size per model; users want more control (suggeste
 7. **User control later**: store cuts as (normal, offset) with offset normalised to the part
    (0 = middle) so planes can be dragged; the paper's conclusion also points to "suggest, user decides".
 
+### 2.3 User options in Chopper and what kakudai does with them (Online: paper re-read 2026-12-03)
+| Chopper option | Paper | kakudai |
+|---|---|---|
+| Paint the surface to steer seams | Section 3.2.4: the seam penalty "is by default based on ambient occlusion ... but we can also use texture edges ... or user input painted onto the model"; Figure 11: "The user may indicate an area that should not be cut" | **Protect brush** in the web app: painted spots (spheres, model mm) add weight x (1 - d/r) per mm of seam (weight 10, vs visibility at most 1), so the search moves cuts away; axis cuts slide within the range that keeps the piece count; the report warns when a cut still crosses a spot. Tested |
+| Gravity direction for the stress analysis | Section 3.2.3, needs FEM; also an upright orientation | **Up axis** setting (Z, Y, X, down variants) fixes the model's orientation; no FEM yet |
+| Objective weights | Table of weights; "the precise desires of a user are difficult to express as objective weights" | Weights in `settings.search` (JSON), not in the UI |
+| Connector pattern and size | "Chopper places connectors, according to a user-provided pattern" | Type, size or auto, clearance |
+| Suggestions, user decides the plane | Conclusion: Chopper "could interactively provide suggestions for cutting planes ... the user would be responsible for the final cutting plane" | **Cut editor**: move or tilt any suggested cut, re-split with your cuts |
+
+Possible next steps from the paper: an "encourage" brush (negative weight), texture-edge seams, a
+structural (stress) term with the up axis as gravity, and suggestions shown while dragging.
+
 ## 3. Connectors
 
 ### 3.1 What existing tools do

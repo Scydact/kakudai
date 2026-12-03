@@ -88,6 +88,23 @@ impl Mesh {
         }
     }
 
+    /// Turn the model so `up` (z, y, x, -z, -y, -x) points along +Z.
+    pub fn set_up(&mut self, up: &str) -> Result<(), String> {
+        let f: fn([f32; 3]) -> [f32; 3] = match up.to_ascii_lowercase().as_str() {
+            "" | "z" | "+z" => return Ok(()),
+            "y" | "+y" => |p| [p[0], -p[2], p[1]],
+            "x" | "+x" => |p| [-p[2], p[1], p[0]],
+            "-z" => |p| [p[0], -p[1], -p[2]],
+            "-y" => |p| [p[0], p[2], -p[1]],
+            "-x" => |p| [p[2], p[1], -p[0]],
+            _ => return Err(format!("unknown up axis '{up}' (z, y, x, -z, -y, -x)")),
+        };
+        for p in &mut self.v {
+            *p = f(*p);
+        }
+        Ok(())
+    }
+
     /// Move so the bounding box min corner is at the origin.
     pub fn to_origin(&mut self) {
         let (lo, _) = self.bounds();
@@ -149,4 +166,31 @@ impl Mesh {
 pub fn tri_area(m: &Mesh, t: &[u32; 3]) -> f64 {
     let [a, b, c] = t.map(|i| d(m.v[i as usize]));
     norm(cross(sub(b, a), sub(c, a))) / 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn up_axes() {
+        for (up, want) in [("y", [0.0, 0.0, 1.0]), ("x", [0.0, 0.0, 1.0]), ("-y", [0.0, 0.0, 1.0]), ("-x", [0.0, 0.0, 1.0]), ("-z", [0.0, 0.0, 1.0])] {
+            let src = match up {
+                "y" => [0.0, 1.0, 0.0],
+                "x" => [1.0, 0.0, 0.0],
+                "-y" => [0.0, -1.0, 0.0],
+                "-x" => [-1.0, 0.0, 0.0],
+                _ => [0.0, 0.0, -1.0],
+            };
+            let mut m = super::Mesh { v: vec![src, [0.0; 3]], t: vec![] };
+            m.set_up(up).unwrap();
+            assert_eq!(m.v[0], want, "{up}");
+        }
+        // a proper rotation keeps the volume sign
+        let mut c = super::Mesh {
+            v: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            t: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        };
+        let v0 = c.volume();
+        c.set_up("x").unwrap();
+        assert!((c.volume() - v0).abs() < 1e-9 && v0 > 0.0);
+    }
 }

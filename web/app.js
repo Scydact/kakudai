@@ -2,6 +2,8 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 
 const $ = (id) => document.getElementById(id);
 const COLORS = [0xe65a46, 0x468cdc, 0x5ab45a, 0xdcaa32, 0xa064c8, 0x3cbebe, 0xf082aa, 0x826e50, 0x78a028, 0x5a5aaa];
@@ -81,7 +83,7 @@ function setBusy(b, text) {
 const fmt = (x, d = 0) => Number(x).toFixed(d);
 
 // ---------- settings ----------
-const FIELDS = ["size", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "engrave", "coupon"];
+const FIELDS = ["size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "engrave", "coupon"];
 function saveSettings() {
   const o = {};
   for (const f of FIELDS) {
@@ -130,6 +132,8 @@ function settingsJson() {
   const size = parseFloat($("size").value);
   s.size_mm = size > 0 ? size : null;
   s.units = $("units").value || null;
+  s.up = $("up").value || "z";
+  s.protect = paint.map((p) => ({ center: p.c, radius: p.r, weight: 10 }));
   if ($("custombed").checked) {
     s.bed_mm = [+$("bedw").value, +$("bedd").value, +$("bedh").value];
     s.printer = null;
@@ -154,6 +158,7 @@ let renderer = null;
 try {
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
   holder.appendChild(renderer.domElement);
 } catch (e) {
   holder.innerHTML = '<div class="nogl">The 3D preview needs WebGL, which this browser has turned off. Splitting and downloads still work.</div>';
@@ -164,14 +169,16 @@ camera.up.set(0, 0, 1);
 camera.position.set(600, -900, 600);
 const controls = renderer ? new OrbitControls(camera, renderer.domElement) : { update() {}, target: new THREE.Vector3() };
 controls.enableDamping = true;
-scene.add(new THREE.HemisphereLight(0xffffff, 0x667080, 1.6));
-const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+// soft studio lighting from an environment map, plus a key light from the camera
+if (renderer) scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x667080, 0.4));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
 camera.add(sun);
 sun.position.set(0.3, 0.6, 1);
 scene.add(camera);
 
 const groups = {};
-for (const g of ["model", "parts", "pins", "planes", "bed"]) {
+for (const g of ["model", "parts", "pins", "planes", "bed", "paint"]) {
   groups[g] = new THREE.Group();
   scene.add(groups[g]);
 }
@@ -221,13 +228,16 @@ function frame() {
   controls.target.copy(s.center);
   controls.update();
 }
+// Smooth shading, but split normals at edges sharper than 35 degrees (cut faces,
+// creases); plain vertex normals smear dark bands across those edges.
 function meshFrom(positions, indices, color) {
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   g.setIndex(new THREE.BufferAttribute(indices, 1));
-  g.computeVertexNormals();
-  const m = new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.05, flatShading: false });
-  return new THREE.Mesh(g, m);
+  const cg = toCreasedNormals(g, (35 * Math.PI) / 180);
+  g.dispose();
+  const m = new THREE.MeshStandardMaterial({ color, roughness: 0.55, metalness: 0.0 });
+  return new THREE.Mesh(cg, m);
 }
 
 // model before splitting, scaled like the pipeline does
@@ -241,16 +251,37 @@ function modelScale() {
   const unit = { mm: 1, cm: 10, m: 1000, in: 25.4, ft: 304.8 }[$("units").value] || info.unit_mm || 1;
   return unit;
 }
+// same axis turns as Mesh::set_up in the Rust core
+const UP = {
+  z: (x, y, z) => [x, y, z], y: (x, y, z) => [x, -z, y], x: (x, y, z) => [-z, y, x],
+  "-z": (x, y, z) => [x, -y, -z], "-y": (x, y, z) => [x, z, -y], "-x": (x, y, z) => [z, y, -x],
+};
+let modelKey = "";
 function showModel() {
-  clearGroup(groups.model);
   if (!rawModel) return;
   const s = modelScale();
-  const m = rawModel.clone();
-  m.scale.setScalar(s);
-  const mn = loaded.info.min;
-  m.position.set(-mn[0] * s, -mn[1] * s, -mn[2] * s);
-  groups.model.add(m);
-  const size = loaded.info.size.map((x) => x * s);
+  const up = $("up").value || "z";
+  const key = `${up}|${s}`;
+  if (key === modelKey && groups.model.children.length) return;
+  if (modelKey && key !== modelKey && paint.length) clearPaint("Painted areas were cleared because the size or orientation changed.");
+  modelKey = key;
+  clearGroup(groups.model);
+  // turn, scale, move the min corner to the origin: what the pipeline does
+  const src = rawModel.positions;
+  const pos = new Float32Array(src.length);
+  const f = UP[up] || UP.z;
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < src.length; i += 3) {
+    const q = f(src[i], src[i + 1], src[i + 2]);
+    for (let k = 0; k < 3; k++) {
+      pos[i + k] = q[k] * s;
+      mn[k] = Math.min(mn[k], pos[i + k]);
+      mx[k] = Math.max(mx[k], pos[i + k]);
+    }
+  }
+  for (let i = 0; i < pos.length; i += 3) for (let k = 0; k < 3; k++) pos[i + k] -= mn[k];
+  groups.model.add(meshFrom(pos, rawModel.indices, 0xb9c0cc));
+  const size = [0, 1, 2].map((k) => mx[k] - mn[k]);
   modelBox = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(...size));
   $("modelinfo").textContent = `${loaded.info.triangles.toLocaleString()} triangles, ${fmt(size[0])} x ${fmt(size[1])} x ${fmt(size[2])} mm`;
   drawBed();
@@ -373,7 +404,7 @@ const ray = new THREE.Raycaster();
 let downAt = null;
 renderer?.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
 renderer?.domElement.addEventListener("pointerup", (e) => {
-  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
+  if (brushOn || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
   const r = renderer.domElement.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const hit = ray.intersectObjects(groups.parts.children)[0];
@@ -471,6 +502,71 @@ $("resplit").addEventListener("click", () => {
   worker.postMessage({ cmd: "split", settings: s });
 });
 
+// ---------- protect brush (Chopper: user-painted seam penalty) ----------
+// Painted spots are spheres in model mm; the search avoids cutting through them.
+let paint = []; // {c: [x, y, z], r}
+let brushOn = false;
+let painting = false;
+const paintMat = new THREE.MeshBasicMaterial({ color: 0xd6453d, transparent: true, opacity: 0.45, depthWrite: false });
+function addPaint(p, r) {
+  const last = paint[paint.length - 1];
+  if (last && Math.hypot(p.x - last.c[0], p.y - last.c[1], p.z - last.c[2]) < r * 0.4) return;
+  paint.push({ c: [p.x, p.y, p.z], r });
+  const s = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 12), paintMat);
+  s.position.copy(p);
+  groups.paint.add(s);
+  $("clearpaint").disabled = false;
+}
+function clearPaint(msg) {
+  paint = [];
+  for (const c of [...groups.paint.children]) {
+    groups.paint.remove(c);
+    c.geometry.dispose();
+  }
+  $("clearpaint").disabled = true;
+  if (msg) status(msg);
+}
+function setBrush(on) {
+  brushOn = on;
+  $("brush").classList.toggle("on", on);
+  $("view").classList.toggle("painting", on);
+  if (on && +$("explode").value !== 0) {
+    $("explode").value = 0;
+    applyExplode();
+    applyToggles();
+  }
+}
+$("brush").addEventListener("click", () => setBrush(!brushOn));
+$("clearpaint").addEventListener("click", () => clearPaint("Painted areas cleared."));
+function paintHit(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  const targets = groups.parts.children.length ? groups.parts.children : groups.model.children;
+  const hit = ray.intersectObjects(targets)[0];
+  // parts may be exploded: paint in assembled coordinates
+  return hit ? hit.point.clone().sub(hit.object.position) : null;
+}
+renderer?.domElement.addEventListener("pointerdown", (e) => {
+  if (!brushOn || e.button !== 0) return;
+  const p = paintHit(e);
+  if (!p) return; // empty space: orbit as usual
+  painting = true;
+  controls.enabled = false;
+  addPaint(p, +$("brushsize").value);
+});
+renderer?.domElement.addEventListener("pointermove", (e) => {
+  if (!painting) return;
+  const p = paintHit(e);
+  if (p) addPaint(p, +$("brushsize").value);
+});
+addEventListener("pointerup", () => {
+  if (painting) {
+    painting = false;
+    controls.enabled = true;
+    status(`${paint.length} painted spot(s): the next split avoids cutting through them.`);
+  }
+});
+
 // ---------- results ----------
 function showReport(rep, seconds) {
   const tb = $("parts").querySelector("tbody");
@@ -528,8 +624,9 @@ function onLoaded(m) {
   clearGroup(groups.pins);
   clearGroup(groups.planes);
   partMeshes = [];
-  const mesh = meshFrom(m.positions, m.indices, 0xb9c0cc);
-  rawModel = mesh;
+  rawModel = { positions: m.positions, indices: m.indices };
+  modelKey = "";
+  clearPaint();
   showModel();
   frame();
   status(`${m.name} loaded (${m.info.format.toUpperCase()}). Set the size and printer, then Split.`);
@@ -605,8 +702,9 @@ addEventListener("keydown", (e) => {
   if (k === "o") $("open").click();
   else if (k === "s") $("split").click();
   else if (k === "f") frame();
+  else if (k === "b") setBrush(!brushOn);
   else if (k === "e") { $("explode").value = +$("explode").value > 0 ? 0 : 0.6; applyExplode(); applyToggles(); }
 });
 
 // for automated checks (scene contents without WebGL)
-window.kakudai = { scene, groups, camera, editedPlane, edits: () => edits };
+window.kakudai = { scene, groups, camera, editedPlane, edits: () => edits, addPaint: (x, y, z, r) => addPaint(new THREE.Vector3(x, y, z), r), paint: () => paint, report: () => result && result.report };

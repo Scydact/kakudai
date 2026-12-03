@@ -6,6 +6,9 @@
 <title>kakudai</title>
 <meta name="description" content="Split large 3D models into printer-sized parts with connectors, in the browser.">
 <link rel="stylesheet" href="style.css">
+<!-- WASM threads need cross-origin isolation; on hosts without COOP/COEP headers
+     (GitHub Pages) this service worker adds them (coi-serviceworker, MIT). -->
+<script src="coi-serviceworker.js"></script>
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
@@ -33,6 +36,10 @@
     <section>
       <h2>Size</h2>
       <label>Longest side (mm)<input id="size" type="number" min="1" step="1" placeholder="keep"></label>
+      <label>Up axis<select id="up">
+        <option value="z">Z up</option><option value="y">Y up (common for scans, OBJ)</option><option value="x">X up</option>
+        <option value="-z">Z down</option><option value="-y">Y down</option><option value="-x">X down</option>
+      </select></label>
       <label>File unit<select id="units">
         <option value="">auto (file or mm)</option><option>mm</option><option>cm</option><option>m</option><option>in</option><option>ft</option>
       </select></label>
@@ -84,6 +91,10 @@
       <label class="check"><input id="showplanes" type="checkbox"> Cut planes</label>
       <label class="check"><input id="showbed" type="checkbox" checked> Print volume</label>
       <button id="fit" class="ghost small">Reset view</button>
+      <span class="sep"></span>
+      <button id="brush" class="small" title="Paint areas the cuts should avoid (B)">Protect brush</button>
+      <label>Size <input id="brushsize" type="range" min="4" max="80" step="1" value="20"></label>
+      <button id="clearpaint" class="ghost small" disabled>Clear</button>
     </div>
     <div id="busy" hidden><div class="spinner"></div><div id="busytext">Working…</div></div>
   </section>
@@ -114,20 +125,6 @@
     </section>
   </aside>
 </main>
-<script>
-// WASM threads need cross-origin isolation. Hosts without COOP/COEP headers
-// (GitHub Pages) get them from coi-sw.js; the page reloads once to pick it up.
-if (!self.crossOriginIsolated && "serviceWorker" in navigator && self.isSecureContext) {
-  navigator.serviceWorker.register("coi-sw.js").then(() => navigator.serviceWorker.ready).then(() => {
-    // reload while still not isolated (the worker may already control the page via
-    // clients.claim(), but this document was loaded without the headers); once only
-    if (!self.crossOriginIsolated && !sessionStorage.getItem("coi-reloaded")) {
-      sessionStorage.setItem("coi-reloaded", "1");
-      location.reload();
-    }
-  }).catch(() => {});
-}
-</script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

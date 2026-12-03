@@ -40,6 +40,11 @@ pub struct Settings {
     /// Fixed cuts (e.g. edited by the user), applied in order instead of the
     /// search; parts that still miss the bed then get axis cuts.
     pub plan: Option<Vec<PlanCut>>,
+    /// Which file axis points up: z (default), y, x, -z, -y, -x.
+    pub up: String,
+    /// Areas painted as "do not cut here", in scaled model mm (after `up`,
+    /// scaling and moving the model's min corner to the origin).
+    pub protect: Vec<cut::Protect>,
 }
 
 /// One planned cut: split node `parent` by the plane normal . p = d.
@@ -53,7 +58,7 @@ pub struct PlanCut {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default(), plan: None }
+        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default(), plan: None, up: "z".into(), protect: vec![] }
     }
 }
 
@@ -211,6 +216,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     // load
     let l = load::load(name, bytes)?;
     let mut mesh = l.mesh;
+    mesh.set_up(&s.up)?;
     let input = InputInfo { name: name.to_string(), format: l.format, triangles: mesh.t.len(), vertices: mesh.v.len(), size_native: mesh.size() };
     log(format!("loaded {name}: {} triangles, {} vertices", input.triangles, input.vertices));
     clk.lap("load", log);
@@ -279,7 +285,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         p.iter().map(|c| (c.parent, cut::Plane::new(c.normal, c.d))).collect()
     } else if s.search.mode == Mode::Beam {
         let conn_d = cs.diameter_mm.unwrap_or(3.0);
-        let (plan, r) = search::search(&solid.man, split_bed, s.max_parts, &s.search, conn_d, cs.wall_mm, log);
+        let (plan, r) = search::search(&solid.man, split_bed, s.max_parts, &s.search, conn_d, cs.wall_mm, &s.protect, log);
         log(format!("search: {} cuts planned, score {:.3}, {} candidates scored, {} fully", plan.len(), r.score, r.candidates_scored, r.candidates_full));
         search_rep = Some(r);
         clk.lap("search", log);
@@ -287,7 +293,21 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     } else {
         vec![]
     };
-    let sp = cut::split_plan(&solid.man, split_bed, s.max_parts, &plan, &mut cut::AxisChooser, log)?;
+    let sp = cut::split_plan(&solid.man, split_bed, s.max_parts, &plan, &mut cut::AxisChooser { protect: s.protect.clone() }, log)?;
+    for (ci, c) in sp.cuts.iter().enumerate() {
+        // a cut whose face runs through a painted area
+        let face = sp.sections[ci].face.to_polygons();
+        for z in &s.protect {
+            let h = c.plane.dist(z.center);
+            if h.abs() < 0.6 * z.radius {
+                let l = c.plane.local(z.center);
+                if connect::inside(&face, l[0], l[1]) {
+                    warnings.push(format!("cut {} passes through a protected area (at {:.0}, {:.0}, {:.0} mm)", c.index, z.center[0], z.center[1], z.center[2]));
+                    break;
+                }
+            }
+        }
+    }
     if sp.cuts.len() > plan.len() && !plan.is_empty() {
         let n = sp.cuts.len() - plan.len();
         warnings.push(if s.plan.is_some() {
@@ -557,5 +577,24 @@ mod tests {
         assert_eq!(c.len(), 2, "{c:?}");
         assert!((c[0].plane.d - 300.0).abs() < 1e-9);
         assert!(out.report.search.is_none());
+    }
+
+    #[test]
+    fn search_avoids_protected_zone() {
+        use manifold_rust::linalg::Vec3;
+        use manifold_rust::manifold::Manifold;
+        // 450 mm bar on a 250 mm bed: without paint the search cuts at the middle
+        let bar = Manifold::cube(Vec3::new(40.0, 40.0, 450.0), false);
+        let stl = cut::from_manifold(&bar).to_stl("bar");
+        let base = Settings { bed_mm: Some([254.0, 254.0, 252.0]), ..Default::default() };
+        let free = run("bar.stl", &stl, &base, &|| 0.0, &mut |_| {}).unwrap();
+        let mid = free.report.cuts[0].plane;
+        let zone = cut::Protect { center: [20.0, 40.0, mid.dist([0.0; 3]).abs().max(225.0)], radius: 15.0, weight: 10.0 };
+        let s = Settings { protect: vec![zone.clone()], ..base };
+        let out = run("bar.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+        assert_eq!(out.report.parts.len(), 2);
+        let c = out.report.cuts[0].plane;
+        assert!(c.dist(zone.center).abs() >= 0.6 * zone.radius, "{c:?} vs {zone:?}");
+        assert!(!out.report.warnings.iter().any(|w| w.contains("protected")), "{:?}", out.report.warnings);
     }
 }

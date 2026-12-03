@@ -280,15 +280,75 @@ pub trait Chooser {
     fn choose(&mut self, part: &Manifold, bed: [f64; 3]) -> Plane;
 }
 
+/// An area the user painted as "do not cut here": a sphere on the surface
+/// (scaled model mm). Cost at a point: weight x (1 - distance / radius).
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Protect {
+    pub center: [f64; 3],
+    pub radius: f64,
+    #[serde(default = "protect_weight")]
+    pub weight: f64,
+}
+
+fn protect_weight() -> f64 {
+    10.0
+}
+
+/// Summed protection cost at `p`.
+pub fn protect_cost(zones: &[Protect], p: [f64; 3]) -> f64 {
+    zones
+        .iter()
+        .map(|z| {
+            let d = crate::mesh::norm(crate::mesh::sub(p, z.center));
+            if d < z.radius { z.weight * (1.0 - d / z.radius) } else { 0.0 }
+        })
+        .sum()
+}
+
 /// Fast first result: axis plane along the axis that misses the bed most, at
-/// floor(k/2)/k of the part's length (k = pieces needed along it).
-pub struct AxisChooser;
+/// floor(k/2)/k of the part's length (k = pieces needed along it). With
+/// protected zones, the plane slides up to a quarter piece either way to
+/// stay clear of them.
+#[derive(Default)]
+pub struct AxisChooser {
+    pub protect: Vec<Protect>,
+}
 
 impl Chooser for AxisChooser {
     fn choose(&mut self, m: &Manifold, bed: [f64; 3]) -> Plane {
         let (lo, hi) = bbox(m);
-        let (_, axis, k) = overflow(size_of(m), bed);
-        Plane::axis(axis, lo[axis] + (hi[axis] - lo[axis]) * (k / 2) as f64 / k as f64)
+        let (r, axis, k) = overflow(size_of(m), bed);
+        let len = hi[axis] - lo[axis];
+        let j = k / 2;
+        let t0 = lo[axis] + len * j as f64 / k as f64;
+        let near: Vec<&Protect> = self
+            .protect
+            .iter()
+            .filter(|z| (0..3).all(|q| z.center[q] > lo[q] - z.radius && z.center[q] < hi[q] + z.radius))
+            .collect();
+        if near.is_empty() {
+            return Plane::axis(axis, t0);
+        }
+        let cost = |t: f64| -> f64 {
+            near.iter().map(|z| {
+                let dd = (z.center[axis] - t).abs();
+                if dd < z.radius { z.weight * (1.0 - dd / z.radius) } else { 0.0 }
+            }).sum()
+        };
+        // keep the piece counts: the lower side holds j bed lengths b, the upper k - j
+        let b = len / r;
+        let (w0, w1) = (lo[axis] + (len - (k - j) as f64 * b).max(0.0), lo[axis] + (j as f64 * b).min(len));
+        let (w0, w1) = (w0.max(t0 - 0.25 * len / k as f64), w1.min(t0 + 0.25 * len / k as f64));
+        let mut best = (cost(t0), 0.0f64, t0);
+        let steps = (w1 - w0).ceil().max(1.0) as i64;
+        for i in 0..=steps {
+            let t = w0 + (w1 - w0) * i as f64 / steps as f64;
+            let c = cost(t);
+            if c < best.0 - 1e-9 || (c <= best.0 + 1e-9 && (t - t0).abs() < best.1.abs()) {
+                best = (c, t - t0, t);
+            }
+        }
+        Plane::axis(axis, best.2)
     }
 }
 
@@ -392,13 +452,25 @@ mod tests {
             assert!((l[0] - 1.5).abs() < 1e-9 && (l[1] + 2.0).abs() < 1e-9 && (l[2] - 0.5).abs() < 1e-9);
         }
         assert_eq!(Plane::axis(0, 0.0).frame(), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn axis_cut_avoids_protected_zone() {
+        // 450 mm bar, 250 mm bed: the middle cut at 225 may move within [200, 250]
+        let bar = Manifold::cube(Vec3::new(40.0, 40.0, 450.0), false);
+        let z = Protect { center: [20.0, 40.0, 225.0], radius: 15.0, weight: 10.0 };
+        let mut ch = AxisChooser { protect: vec![z] };
+        let p = ch.choose(&bar, [250.0; 3]);
+        assert!((p.d - 225.0).abs() >= 15.0 - 1e-9 && p.d >= 200.0 - 1e-9 && p.d <= 250.0 + 1e-9, "{p:?}");
+        let s = split(&bar, [250.0; 3], 10, &mut ch, &mut |_| {}).unwrap();
+        assert_eq!(s.parts.len(), 2);
         assert_eq!(Plane::axis(2, 0.0).frame(), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
     }
 
     #[test]
     fn long_bar_three_parts_and_sections() {
         let bar = Manifold::cube(Vec3::new(600.0, 40.0, 40.0), false);
-        let s = split(&bar, [250.0, 250.0, 250.0], 50, &mut AxisChooser, &mut |_| {}).unwrap();
+        let s = split(&bar, [250.0, 250.0, 250.0], 50, &mut AxisChooser::default(), &mut |_| {}).unwrap();
         assert_eq!(s.parts.len(), 3);
         let v: f64 = s.parts.iter().map(|(_, m)| m.volume()).sum();
         assert!((v - 600.0 * 1600.0).abs() < 1e-6);

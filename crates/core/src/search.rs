@@ -189,6 +189,7 @@ struct Ctx<'a> {
     vis: PointGrid,
     vis_val: Vec<f64>,
     sym: Option<Plane>,
+    protect: Vec<crate::cut::Protect>,
     mean_vis: f64,
     normals: Vec<[f64; 3]>,
     conn_r: f64,
@@ -419,7 +420,14 @@ fn sweep(ctx: &Ctx, part: &Manifold, mesh: &Mesh, vis: &[f64], scored: &mut usiz
                     let l = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
                     let va = vis[a.2] + (vis[a.3] - vis[a.2]) * a.4;
                     let vb = vis[b.2] + (vis[b.3] - vis[b.2]) * b.4;
-                    seam += l * 0.5 * (va + vb);
+                    // painted "do not cut" areas make the seam expensive (Chopper: user-painted penalty)
+                    let paint = if ctx.protect.is_empty() {
+                        0.0
+                    } else {
+                        let mid = [0, 1, 2].map(|k| 0.5 * (q6[0][k] + q6[1][k]));
+                        crate::cut::protect_cost(&ctx.protect, mid)
+                    };
+                    seam += l * (0.5 * (va + vb) + paint);
                 }
             }
             area[fi] = (a2 / 2.0).max(0.0);
@@ -693,7 +701,8 @@ pub fn proxy(m: &Manifold, target: usize) -> Manifold {
 }
 
 /// Beam search. Returns the cut plan (parent node id, plane) for `split_plan`.
-pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSettings, conn_d: f64, wall: f64, log: &mut dyn FnMut(String)) -> (Vec<(usize, Plane)>, SearchReport) {
+#[allow(clippy::too_many_arguments)]
+pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSettings, conn_d: f64, wall: f64, protect: &[crate::cut::Protect], log: &mut dyn FnMut(String)) -> (Vec<(usize, Plane)>, SearchReport) {
     let mut rep = SearchReport::default();
     let px = proxy(solid, s.proxy_tris);
     rep.proxy_triangles = px.num_tri();
@@ -728,6 +737,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
         vis,
         vis_val,
         sym,
+        protect: protect.to_vec(),
         mean_vis: 1.0,
         normals,
         conn_r: conn_d / 2.0,
@@ -906,9 +916,9 @@ mod tests {
     fn bar_search_fits_and_is_symmetric() {
         let bar = Manifold::cube(Vec3::new(500.0, 60.0, 60.0), false);
         let s = SearchSettings::default();
-        let (plan, rep) = search(&bar, [250.0; 3], 50, &s, 3.0, 1.2, &mut |_| {});
+        let (plan, rep) = search(&bar, [250.0; 3], 50, &s, 3.0, 1.2, &[], &mut |_| {});
         assert!(!plan.is_empty());
-        let sp = crate::cut::split_plan(&bar, [250.0; 3], 50, &plan, &mut crate::cut::AxisChooser, &mut |_| {}).unwrap();
+        let sp = crate::cut::split_plan(&bar, [250.0; 3], 50, &plan, &mut crate::cut::AxisChooser::default(), &mut |_| {}).unwrap();
         assert!(sp.parts.iter().all(|(_, m)| crate::cut::fits_part(m, [250.0; 3])));
         // 500 mm on a 250 mm bed: one cut in the middle
         assert_eq!(sp.parts.len(), 2, "{:?}", plan);
@@ -933,6 +943,7 @@ mod tests {
             vis: PointGrid::new(vec![[0.0; 3]], 1.0),
             vis_val: vec![1.0],
             sym: None,
+            protect: vec![],
             mean_vis: 1.0,
             normals: vec![[1.0, 0.0, 0.0]],
             conn_r: 1.5,
