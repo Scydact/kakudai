@@ -163,6 +163,19 @@ fn vertex_normals(m: &Mesh) -> Vec<[f64; 3]> {
     }).collect()
 }
 
+/// Debug timer (KAKUDAI_DEBUG); `Instant::now` panics on wasm32-unknown-unknown.
+#[cfg(not(target_arch = "wasm32"))]
+fn tick() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+#[cfg(target_arch = "wasm32")]
+fn tick() -> Option<std::time::Instant> {
+    None
+}
+fn since(t: &Option<std::time::Instant>) -> String {
+    t.map(|t| format!("{:?}", t.elapsed())).unwrap_or_default()
+}
+
 /// Fixed data for one search.
 struct Ctx<'a> {
     s: &'a SearchSettings,
@@ -689,16 +702,16 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
     let vn = vertex_normals(&mesh);
     let (lo, hi) = bbox(&px);
     let diag = norm(sub(hi, lo));
-    let t_pre = std::time::Instant::now();
+    let t_pre = tick();
     let vis_val = visibility(&mesh, &bvh, &vn, diag * 1e-4);
     if std::env::var("KAKUDAI_DEBUG").is_ok() {
-        eprintln!("  visibility: {:?}", t_pre.elapsed());
+        eprintln!("  visibility: {}", since(&t_pre));
     }
     let normals = normals(s.subdivisions);
-    let t_sym = std::time::Instant::now();
+    let t_sym = tick();
     let sym = symmetry(&mesh, &normals, diag);
     if std::env::var("KAKUDAI_DEBUG").is_ok() {
-        eprintln!("  symmetry: {:?}", t_sym.elapsed());
+        eprintln!("  symmetry: {}", since(&t_sym));
     }
     rep.symmetry_plane = sym;
     let mut bed_sorted = bed;
@@ -745,12 +758,12 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 let pm = from_manifold(&part.man);
                 let pvn = vertex_normals(&pm);
                 let pvis: Vec<f64> = pm.v.iter().map(|&p| ctx.visibility(dv(p))).collect();
-                let t_sw = std::time::Instant::now();
+                let t_sw = tick();
                 let mut c = sweep(&ctx, &part.man, &pm, &pvis, &mut rep.candidates_scored);
                 if std::env::var("KAKUDAI_DEBUG").is_ok() {
-                    eprintln!("  sweep {} tris: {:?}", pm.t.len(), t_sw.elapsed());
+                    eprintln!("  sweep {} tris: {}", pm.t.len(), since(&t_sw));
                 }
-                let t_full = std::time::Instant::now();
+                let t_full = tick();
                 // cheap score in the context of this part alone
                 let cheap = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym;
                 c.sort_by(|a, b| cheap(a).partial_cmp(&cheap(b)).unwrap());
@@ -778,7 +791,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 }
                 full.retain(|c| c.conn.unwrap().is_finite());
                 if std::env::var("KAKUDAI_DEBUG").is_ok() {
-                    eprintln!("  full terms: {:?}", t_full.elapsed());
+                    eprintln!("  full terms: {}", since(&t_full));
                 }
                 full
             });
@@ -797,7 +810,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 }
             }
             let cands = pick;
-            let t_kids = std::time::Instant::now();
+            let t_kids = tick();
             // expand
             let kid = |c: Cand| -> Vec<Tree> {
                 let (above, below) = part.man.split_by_plane(manifold_rust::linalg::Vec3::new(c.plane.n[0], c.plane.n[1], c.plane.n[2]), c.plane.d);
@@ -822,7 +835,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
             let mut kids: Vec<Tree> = par_flat_map(cands, kid);
             kids.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap());
             if std::env::var("KAKUDAI_DEBUG").is_ok() {
-                eprintln!("  kids {}: {:?}", kids.len(), t_kids.elapsed());
+                eprintln!("  kids {}: {}", kids.len(), since(&t_kids));
             }
             // diversity: drop a child whose new plane is close to a kept sibling's
             let mut kept: Vec<Tree> = vec![];

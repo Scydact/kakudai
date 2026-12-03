@@ -271,6 +271,16 @@ name = "kakudai-orient"
 version = "0.1.0"
 
 [[package]]
+name = "kakudai-wasm"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "kakudai-core",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

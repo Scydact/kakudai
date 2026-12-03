@@ -3,10 +3,18 @@
 Split large statue-like 3D models into printer-sized parts with connectors (pins, pegs), in Rust,
 for the browser (WASM), command line and desktop.
 
-Status: M3 (automatic cut search). See `docs/RESEARCH.md`, `docs/M0_BENCHMARK.md`, `docs/M1.md`,
+Status: M4 (browser app). See `docs/M4.md`.
+Earlier steps: See `docs/RESEARCH.md`, `docs/M0_BENCHMARK.md`, `docs/M1.md`,
 `docs/M2.md` (connectors), `docs/M3.md` (search) and `docs/ORIENT.md` (orientation crate).
 
-## Use
+## Browser app
+```
+./build_web.sh            # WASM into web/pkg (needs wasm-bindgen CLI 0.2.130)
+python3 tools/serve.py    # http://localhost:8077
+```
+Drop a model, set the size and printer, Split, Download ZIP. Desktop browsers with WebGL.
+
+## Command line
 ```
 cargo run --release -p kakudai -- split MODEL.stl --size 400 --printer "Bambu Lab P1S"
 cargo run --release -p kakudai -- split MODEL.ply --units m --bed 220x220x250 -o out/

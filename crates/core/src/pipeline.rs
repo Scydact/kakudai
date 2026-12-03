@@ -119,6 +119,8 @@ pub struct Output {
     /// (relative path, bytes)
     pub files: Vec<(String, Vec<u8>)>,
     pub report: Report,
+    /// parts in assembled position (scaled model mm), same order as `report.parts`, for previews
+    pub assembled: Vec<Mesh>,
 }
 
 struct Clock<'a> {
@@ -296,6 +298,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     log(format!("connectors: {} ({:?})", pl.connectors.len(), cs.kind));
     let mut parts: Vec<(usize, Mesh, usize)> = vec![];
     let mut rotated: std::collections::HashSet<usize> = Default::default();
+    let mut assembled: Vec<Mesh> = vec![];
     for &i in &order {
         let (id, m) = &sp.parts[i];
         let mut m = m.clone();
@@ -316,6 +319,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         }
         // a part that only fits in its minimum-OBB frame is rotated into it for printing
         let mut mesh = cut::from_manifold(&m);
+        assembled.push(mesh.clone());
         if !cut::fits(cut::size_of(&m), split_bed) && cut::fits_part(&m, split_bed) {
             let ob = cut::part_obb(&m);
             let a = ob.axes;
@@ -470,7 +474,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         timings_ms: clk.laps,
     };
     files.push(("report.json".into(), serde_json::to_vec_pretty(&report).unwrap()));
-    Ok(Output { files, report })
+    Ok(Output { files, report, assembled })
 }
 
 #[cfg(test)]

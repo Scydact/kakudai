@@ -4,6 +4,7 @@
 pub mod bvh;
 pub mod connect;
 pub mod cut;
+pub mod example;
 pub mod load;
 pub mod mesh;
 pub mod pack;

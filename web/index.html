@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kakudai</title>
+<meta name="description" content="Split large 3D models into printer-sized parts with connectors, in the browser.">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header>
+  <div class="brand">kakudai <span class="sub">split models for printing</span></div>
+  <div class="actions">
+    <button id="open">Open model…</button>
+    <button id="example" class="ghost">Example</button>
+    <input type="file" id="file" accept=".stl,.obj,.ply,.3mf" hidden>
+    <span id="status" class="status">Drop an STL, OBJ, PLY or 3MF anywhere</span>
+  </div>
+  <div class="actions right">
+    <button id="split" class="primary" disabled>Split</button>
+    <button id="download" disabled>Download ZIP</button>
+  </div>
+</header>
+
+<main>
+  <aside id="settings">
+    <section>
+      <h2>Size</h2>
+      <label>Longest side (mm)<input id="size" type="number" min="1" step="1" placeholder="keep"></label>
+      <label>File unit<select id="units">
+        <option value="">auto (file or mm)</option><option>mm</option><option>cm</option><option>m</option><option>in</option><option>ft</option>
+      </select></label>
+      <div id="modelinfo" class="hint"></div>
+    </section>
+    <section>
+      <h2>Printer</h2>
+      <label>Preset<input id="printer" list="printers" placeholder="Bambu Lab P1S"></label>
+      <datalist id="printers"></datalist>
+      <label class="check"><input id="custombed" type="checkbox"> Custom print volume</label>
+      <div id="bedrow" class="row3" hidden>
+        <label>W<input id="bedw" type="number" value="220"></label>
+        <label>D<input id="bedd" type="number" value="220"></label>
+        <label>H<input id="bedh" type="number" value="250"></label>
+      </div>
+      <label>Margin (mm)<input id="margin" type="number" min="0" step="0.5" value="2"></label>
+      <div id="bedinfo" class="hint"></div>
+    </section>
+    <section>
+      <h2>Cuts</h2>
+      <label>Method<select id="mode">
+        <option value="beam">Search (best cuts, slower)</option>
+        <option value="axis">Fast (even X/Y/Z cuts)</option>
+      </select></label>
+      <label>Beam width<input id="beam" type="number" min="1" max="8" value="4"></label>
+    </section>
+    <section>
+      <h2>Connectors</h2>
+      <label>Type<select id="kind">
+        <option value="dowel">Dowel pins (separate)</option>
+        <option value="plug">Printed pegs</option>
+        <option value="none">None (glue only)</option>
+      </select></label>
+      <label>Pin diameter<select id="pin">
+        <option value="">auto (5, 4, 3, 1.75 mm)</option><option>5</option><option>4</option><option>3</option><option>1.75</option>
+      </select></label>
+      <label>Clearance (mm)<input id="clearance" type="number" min="0" step="0.05" value="0.2"></label>
+      <label class="check"><input id="engrave" type="checkbox" checked> Engrave part names</label>
+      <label class="check"><input id="coupon" type="checkbox" checked> Fit-test coupon</label>
+    </section>
+  </aside>
+
+  <section id="view">
+    <div id="canvas"></div>
+    <div id="drop" hidden><div>Drop the model to load it</div></div>
+    <div id="viewbar">
+      <label>Explode <input id="explode" type="range" min="0" max="1" step="0.01" value="0"></label>
+      <label class="check"><input id="showpins" type="checkbox" checked> Connectors</label>
+      <label class="check"><input id="showplanes" type="checkbox"> Cut planes</label>
+      <label class="check"><input id="showbed" type="checkbox" checked> Print volume</label>
+      <button id="fit" class="ghost small">Reset view</button>
+    </div>
+    <div id="busy" hidden><div class="spinner"></div><div id="busytext">Working…</div></div>
+  </section>
+
+  <aside id="results">
+    <section>
+      <h2>Parts</h2>
+      <div id="summary" class="hint">Split the model to see its parts.</div>
+      <table id="parts"><tbody></tbody></table>
+    </section>
+    <section>
+      <h2>Assembly</h2>
+      <ol id="assembly" class="small"></ol>
+    </section>
+    <section>
+      <h2>Warnings</h2>
+      <ul id="warnings" class="small"></ul>
+    </section>
+    <section>
+      <h2>Log</h2>
+      <pre id="log"></pre>
+    </section>
+  </aside>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

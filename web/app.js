@@ -1,0 +1,514 @@
+// kakudai browser app: settings, 3D preview (three.js), WASM pipeline in a worker.
+
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const $ = (id) => document.getElementById(id);
+const COLORS = [0xe65a46, 0x468cdc, 0x5ab45a, 0xdcaa32, 0xa064c8, 0x3cbebe, 0xf082aa, 0x826e50, 0x78a028, 0x5a5aaa];
+
+// ---------- state ----------
+let printers = [];
+let defaults = null;
+let defaultPrinter = "Bambu Lab P1S";
+let loaded = null; // {name, info}
+let result = null; // {report, files}
+let busy = false;
+
+// ---------- worker ----------
+const worker = new Worker("worker.js", { type: "module" });
+const pending = [];
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.log) return log(m.log);
+  if (m.error) {
+    setBusy(false);
+    status("Error: " + m.error, true);
+    log("error: " + m.error);
+    return;
+  }
+  if (m.ready) return onReady(m);
+  if (m.loaded) return onLoaded(m);
+  if (m.done) return onDone(m);
+  if (m.zip) return onZip(m.zip);
+};
+worker.onerror = (e) => {
+  setBusy(false);
+  status("Worker failed to start: " + (e.message || e), true);
+};
+worker.postMessage({ cmd: "init" });
+
+function onReady(m) {
+  printers = m.printers;
+  defaults = m.defaults;
+  defaultPrinter = m.defaultPrinter;
+  const dl = $("printers");
+  for (const p of printers) {
+    const o = document.createElement("option");
+    o.value = p.name;
+    dl.appendChild(o);
+  }
+  $("printer").placeholder = defaultPrinter;
+  restoreSettings();
+  updateBedInfo();
+  status("Ready. Drop an STL, OBJ, PLY or 3MF anywhere, or open one.");
+  const q = new URLSearchParams(location.search).get("model");
+  if (q) loadUrl(q);
+}
+
+// ---------- UI helpers ----------
+function status(s, err) {
+  const e = $("status");
+  e.textContent = s;
+  e.style.color = err ? "var(--warn)" : "";
+}
+function log(s) {
+  const e = $("log");
+  e.textContent += s + "\n";
+  e.scrollTop = e.scrollHeight;
+  if (busy) $("busytext").textContent = s;
+}
+function setBusy(b, text) {
+  busy = b;
+  $("busy").hidden = !b;
+  if (text) $("busytext").textContent = text;
+  $("split").disabled = b || !loaded;
+  $("download").disabled = b || !result;
+  $("open").disabled = b;
+  $("example").disabled = b;
+}
+const fmt = (x, d = 0) => Number(x).toFixed(d);
+
+// ---------- settings ----------
+const FIELDS = ["size", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "engrave", "coupon"];
+function saveSettings() {
+  const o = {};
+  for (const f of FIELDS) {
+    const e = $(f);
+    o[f] = e.type === "checkbox" ? e.checked : e.value;
+  }
+  try { localStorage.setItem("kakudai.settings", JSON.stringify(o)); } catch (_) {}
+}
+function restoreSettings() {
+  let o = null;
+  try { o = JSON.parse(localStorage.getItem("kakudai.settings") || "null"); } catch (_) {}
+  if (o) {
+    for (const f of FIELDS) {
+      if (!(f in o)) continue;
+      const e = $(f);
+      if (e.type === "checkbox") e.checked = o[f];
+      else e.value = o[f];
+    }
+  }
+  $("bedrow").hidden = !$("custombed").checked;
+}
+for (const f of FIELDS) {
+  $(f).addEventListener("change", () => {
+    $("bedrow").hidden = !$("custombed").checked;
+    saveSettings();
+    updateBedInfo();
+    if (loaded && !result) showModel();
+  });
+}
+
+function currentBed() {
+  if ($("custombed").checked) return { name: null, bed: [+$("bedw").value, +$("bedd").value, +$("bedh").value] };
+  const q = ($("printer").value || defaultPrinter).trim().toLowerCase();
+  const p = printers.find((p) => p.name.toLowerCase() === q || p.model.toLowerCase() === q)
+    || printers.filter((p) => p.name.toLowerCase().includes(q) || p.model.toLowerCase().includes(q))[0];
+  return p ? { name: p.name, bed: p.bed } : null;
+}
+function updateBedInfo() {
+  const b = currentBed();
+  $("bedinfo").textContent = b ? `${b.name ? b.name + ": " : ""}${fmt(b.bed[0])} x ${fmt(b.bed[1])} x ${fmt(b.bed[2])} mm usable` : "Printer not found";
+  drawBed();
+}
+
+function settingsJson() {
+  const s = JSON.parse(JSON.stringify(defaults));
+  const size = parseFloat($("size").value);
+  s.size_mm = size > 0 ? size : null;
+  s.units = $("units").value || null;
+  if ($("custombed").checked) {
+    s.bed_mm = [+$("bedw").value, +$("bedd").value, +$("bedh").value];
+    s.printer = null;
+  } else {
+    s.bed_mm = null;
+    s.printer = $("printer").value.trim() || null;
+  }
+  s.margin_mm = parseFloat($("margin").value) || 0;
+  s.search.mode = $("mode").value;
+  s.search.beam_width = Math.max(1, parseInt($("beam").value) || 4);
+  s.connectors.kind = $("kind").value;
+  s.connectors.diameter_mm = $("pin").value ? parseFloat($("pin").value) : null;
+  s.connectors.clearance_mm = parseFloat($("clearance").value) || 0;
+  s.connectors.engrave = $("engrave").checked;
+  s.connectors.coupon = $("coupon").checked;
+  return s;
+}
+
+// ---------- viewer ----------
+const holder = $("canvas");
+let renderer = null;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(window.devicePixelRatio);
+  holder.appendChild(renderer.domElement);
+} catch (e) {
+  holder.innerHTML = '<div class="nogl">The 3D preview needs WebGL, which this browser has turned off. Splitting and downloads still work.</div>';
+}
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 1, 100000);
+camera.up.set(0, 0, 1);
+camera.position.set(600, -900, 600);
+const controls = renderer ? new OrbitControls(camera, renderer.domElement) : { update() {}, target: new THREE.Vector3() };
+controls.enableDamping = true;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x667080, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+camera.add(sun);
+sun.position.set(0.3, 0.6, 1);
+scene.add(camera);
+
+const groups = {};
+for (const g of ["model", "parts", "pins", "planes", "bed"]) {
+  groups[g] = new THREE.Group();
+  scene.add(groups[g]);
+}
+let partMeshes = []; // {mesh, center, below?}
+let modelBox = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(200, 200, 200));
+
+function themeColors() {
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  return { bg: dark ? 0x20252d : 0xe9ecf1, bed: dark ? 0x6d7b90 : 0x8a94a6 };
+}
+function resize() {
+  if (!renderer) return;
+  const w = holder.clientWidth, h = holder.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / Math.max(h, 1);
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(holder);
+function loop() {
+  if (!renderer) return;
+  requestAnimationFrame(loop);
+  controls.update();
+  renderer.setClearColor(themeColors().bg);
+  renderer.render(scene, camera);
+}
+resize();
+loop();
+
+function clearGroup(g) {
+  for (const c of [...g.children]) {
+    g.remove(c);
+    c.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) o.material.dispose();
+    });
+  }
+}
+function frame() {
+  const s = new THREE.Sphere();
+  modelBox.getBoundingSphere(s);
+  const r = Math.max(s.radius, 10);
+  const dir = new THREE.Vector3(0.55, -0.85, 0.55).normalize();
+  camera.position.copy(s.center).addScaledVector(dir, r * 2.8);
+  camera.near = r / 100;
+  camera.far = r * 100;
+  camera.updateProjectionMatrix();
+  controls.target.copy(s.center);
+  controls.update();
+}
+function meshFrom(positions, indices, color) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  g.setIndex(new THREE.BufferAttribute(indices, 1));
+  g.computeVertexNormals();
+  const m = new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.05, flatShading: false });
+  return new THREE.Mesh(g, m);
+}
+
+// model before splitting, scaled like the pipeline does
+let rawModel = null;
+function modelScale() {
+  if (!loaded) return 1;
+  const info = loaded.info;
+  const longest = Math.max(...info.size);
+  const size = parseFloat($("size").value);
+  if (size > 0) return size / longest;
+  const unit = { mm: 1, cm: 10, m: 1000, in: 25.4, ft: 304.8 }[$("units").value] || info.unit_mm || 1;
+  return unit;
+}
+function showModel() {
+  clearGroup(groups.model);
+  if (!rawModel) return;
+  const s = modelScale();
+  const m = rawModel.clone();
+  m.scale.setScalar(s);
+  const mn = loaded.info.min;
+  m.position.set(-mn[0] * s, -mn[1] * s, -mn[2] * s);
+  groups.model.add(m);
+  const size = loaded.info.size.map((x) => x * s);
+  modelBox = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(...size));
+  $("modelinfo").textContent = `${loaded.info.triangles.toLocaleString()} triangles, ${fmt(size[0])} x ${fmt(size[1])} x ${fmt(size[2])} mm`;
+  drawBed();
+}
+
+function drawBed() {
+  clearGroup(groups.bed);
+  const b = currentBed();
+  if (!b || !$("showbed").checked) return;
+  const [w, d, h] = b.bed;
+  const geo = new THREE.EdgesGeometry(new THREE.BoxGeometry(w, d, h));
+  const line = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: themeColors().bed, transparent: true, opacity: 0.7 }));
+  // beside the model, on the same floor
+  const off = modelBox.max.x + 40;
+  line.position.set(off + w / 2, d / 2, h / 2);
+  groups.bed.add(line);
+  const plate = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial({ color: themeColors().bed, transparent: true, opacity: 0.18, side: THREE.DoubleSide }));
+  plate.position.set(off + w / 2, d / 2, 0);
+  groups.bed.add(plate);
+}
+$("showbed").addEventListener("change", drawBed);
+
+function showParts(parts, report) {
+  clearGroup(groups.model);
+  clearGroup(groups.parts);
+  clearGroup(groups.pins);
+  clearGroup(groups.planes);
+  partMeshes = [];
+  modelBox = new THREE.Box3();
+  parts.forEach((p, i) => {
+    const mesh = meshFrom(p.positions, p.indices, COLORS[i % COLORS.length]);
+    mesh.geometry.computeBoundingBox();
+    modelBox.union(mesh.geometry.boundingBox);
+    const center = new THREE.Vector3();
+    mesh.geometry.boundingBox.getCenter(center);
+    mesh.userData.index = i;
+    groups.parts.add(mesh);
+    partMeshes.push({ mesh, center });
+  });
+  const mc = new THREE.Vector3();
+  modelBox.getCenter(mc);
+  for (const pm of partMeshes) pm.dir = pm.center.clone().sub(mc);
+  // node id -> part index
+  const nodeIdx = new Map(report.parts.map((p, i) => [p.node, i]));
+  // connectors
+  const pinMat = new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.4, emissive: 0x222222 });
+  for (const c of report.connectors) {
+    const cut = report.cuts[c.cut - 1];
+    const n = new THREE.Vector3(...cut.plane.n);
+    const len = c.length_mm;
+    const geo = new THREE.CylinderGeometry(c.diameter_mm / 2, c.diameter_mm / 2, len, 20);
+    const pin = new THREE.Mesh(geo, pinMat);
+    pin.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+    const at = new THREE.Vector3(...c.at);
+    // dowels are centred on the plane, plugs stand on it
+    pin.userData.base = c.kind === "plug" ? at.clone().addScaledVector(n, len / 2) : at;
+    pin.userData.parts = [nodeIdx.get(c.below), nodeIdx.get(c.above)];
+    groups.pins.add(pin);
+  }
+  // cut planes
+  const size = new THREE.Vector3();
+  modelBox.getSize(size);
+  const r = size.length() * 0.35;
+  for (const cut of report.cuts) {
+    const n = new THREE.Vector3(...cut.plane.n);
+    const p = mc.clone().addScaledVector(n, cut.plane.d - n.dot(mc));
+    const pl = new THREE.Mesh(new THREE.PlaneGeometry(r * 2, r * 2), new THREE.MeshBasicMaterial({ color: 0x2f6fde, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false }));
+    pl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+    pl.position.copy(p);
+    groups.planes.add(pl);
+  }
+  applyExplode();
+  applyToggles();
+  drawBed();
+}
+
+function applyExplode() {
+  const k = +$("explode").value;
+  for (const pm of partMeshes) pm.mesh.position.copy(pm.dir).multiplyScalar(k * 0.8);
+  for (const pin of groups.pins.children) {
+    const [a, b] = pin.userData.parts;
+    const off = new THREE.Vector3();
+    let n = 0;
+    for (const i of [a, b]) {
+      if (i !== undefined && partMeshes[i]) {
+        off.add(partMeshes[i].mesh.position);
+        n++;
+      }
+    }
+    if (n) off.multiplyScalar(1 / n);
+    pin.position.copy(pin.userData.base).add(off);
+  }
+}
+function applyToggles() {
+  groups.pins.visible = $("showpins").checked;
+  groups.planes.visible = $("showplanes").checked && +$("explode").value === 0;
+}
+$("explode").addEventListener("input", () => { applyExplode(); applyToggles(); });
+$("showpins").addEventListener("change", applyToggles);
+$("showplanes").addEventListener("change", applyToggles);
+$("fit").addEventListener("click", frame);
+
+let selected = -1;
+function select(i) {
+  selected = selected === i ? -1 : i;
+  partMeshes.forEach((pm, j) => {
+    const on = selected < 0 || j === selected;
+    pm.mesh.material.transparent = !on;
+    pm.mesh.material.opacity = on ? 1 : 0.15;
+    pm.mesh.material.depthWrite = on;
+  });
+  document.querySelectorAll("#parts tr").forEach((tr, j) => tr.classList.toggle("sel", j === selected));
+}
+// click a part in the view
+const ray = new THREE.Raycaster();
+let downAt = null;
+renderer?.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
+renderer?.domElement.addEventListener("pointerup", (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  const hit = ray.intersectObjects(groups.parts.children)[0];
+  if (hit) select(hit.object.userData.index);
+});
+
+// ---------- results ----------
+function showReport(rep, seconds) {
+  const tb = $("parts").querySelector("tbody");
+  tb.innerHTML = "";
+  rep.parts.forEach((p, i) => {
+    const tr = document.createElement("tr");
+    const col = "#" + COLORS[i % COLORS.length].toString(16).padStart(6, "0");
+    tr.innerHTML = `<td><span class="swatch" style="background:${col}"></span>${p.name}</td><td>${fmt(p.size_mm[0])} x ${fmt(p.size_mm[1])} x ${fmt(p.size_mm[2])}</td><td>plate ${p.plate}</td>`;
+    tr.title = `${p.triangles.toLocaleString()} triangles, ${fmt(p.volume_mm3 / 1000, 0)} cm³, orientation ${p.orientation}${p.bodies > 1 ? `, ${p.bodies} bodies` : ""}`;
+    tr.addEventListener("click", () => select(i));
+    tb.appendChild(tr);
+  });
+  const pins = rep.connectors.length;
+  const kind = rep.connectors[0] ? (rep.connectors[0].kind === "plug" ? "pegs" : "pins") : "connectors";
+  $("summary").textContent = `${rep.parts.length} parts on ${rep.plates} plate(s), ${rep.cuts.length} cuts, ${pins} ${kind}. ${fmt(seconds, 1)} s.`;
+  const as = $("assembly");
+  as.innerHTML = "";
+  for (const a of rep.assembly) {
+    const li = document.createElement("li");
+    li.textContent = a.replace(/^\d+\.\s*/, "");
+    as.appendChild(li);
+  }
+  const w = $("warnings");
+  w.innerHTML = "";
+  for (const s of rep.warnings) {
+    const li = document.createElement("li");
+    li.textContent = s;
+    w.appendChild(li);
+  }
+  if (!rep.warnings.length) w.innerHTML = '<li style="color:var(--muted)">None</li>';
+}
+
+// ---------- actions ----------
+function loadBytes(name, bytes) {
+  if (busy) return;
+  result = null;
+  $("log").textContent = "";
+  setBusy(true, "Loading " + name);
+  status("Loading " + name + "…");
+  worker.postMessage({ cmd: "load", name, bytes }, [bytes]);
+}
+async function loadFile(f) {
+  loadBytes(f.name, await f.arrayBuffer());
+}
+async function loadUrl(u) {
+  const r = await fetch(u);
+  if (!r.ok) return status(`Could not fetch ${u}: ${r.status}`, true);
+  loadBytes(u.split("/").pop(), await r.arrayBuffer());
+}
+function onLoaded(m) {
+  setBusy(false);
+  loaded = { name: m.name, info: m.info };
+  result = null;
+  clearGroup(groups.parts);
+  clearGroup(groups.pins);
+  clearGroup(groups.planes);
+  partMeshes = [];
+  const mesh = meshFrom(m.positions, m.indices, 0xb9c0cc);
+  rawModel = mesh;
+  showModel();
+  frame();
+  status(`${m.name} loaded (${m.info.format.toUpperCase()}). Set the size and printer, then Split.`);
+  $("summary").textContent = "Split the model to see its parts.";
+  $("parts").querySelector("tbody").innerHTML = "";
+  $("assembly").innerHTML = "";
+  $("warnings").innerHTML = "";
+  setBusy(false);
+}
+function onDone(m) {
+  result = { report: m.report, files: m.files };
+  setBusy(false);
+  showParts(m.parts, m.report);
+  showReport(m.report, m.seconds);
+  frame();
+  status(`${loaded.name}: ${m.report.parts.length} parts. Download the ZIP for STL, 3MF and the assembly guide.`);
+}
+function onZip(zip) {
+  setBusy(false);
+  const stem = (loaded ? loaded.name : "model").replace(/\.[^.]*$/, "");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
+  a.download = stem + "_parts.zip";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+}
+
+$("open").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); e.target.value = ""; });
+$("example").addEventListener("click", () => {
+  if (busy) return;
+  result = null;
+  $("log").textContent = "";
+  setBusy(true, "Making the example");
+  if (!$("size").value) $("size").value = 520;
+  saveSettings();
+  worker.postMessage({ cmd: "example" });
+});
+$("split").addEventListener("click", () => {
+  if (!loaded || busy) return;
+  if (!currentBed()) return status("Printer not found: pick one from the list or set a custom print volume.", true);
+  $("log").textContent = "";
+  select(-1);
+  setBusy(true, "Splitting…");
+  status("Splitting " + loaded.name + "…");
+  worker.postMessage({ cmd: "split", settings: settingsJson() });
+});
+$("download").addEventListener("click", () => {
+  if (!result || busy) return;
+  setBusy(true, "Packing ZIP");
+  const stem = loaded.name.replace(/\.[^.]*$/, "");
+  worker.postMessage({ cmd: "zip", root: stem + "_parts" });
+});
+
+// drag and drop anywhere
+let dragDepth = 0;
+addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; $("drop").hidden = false; });
+addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("drop").hidden = true; } });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  $("drop").hidden = true;
+  const f = e.dataTransfer.files[0];
+  if (f) loadFile(f);
+});
+// keyboard: O open, S split, F frame, E toggle explode
+addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "o") $("open").click();
+  else if (k === "s") $("split").click();
+  else if (k === "f") frame();
+  else if (k === "e") { $("explode").value = +$("explode").value > 0 ? 0 : 0.6; applyExplode(); applyToggles(); }
+});
+
+// for automated checks (scene contents without WebGL)
+window.kakudai = { scene, groups, camera };

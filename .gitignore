@@ -3,3 +3,5 @@ target/
 *.ply
 *.3mf
 /bench-out/
+/web/pkg/
+/web/models
