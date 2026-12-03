@@ -1,0 +1,139 @@
+//! Indexed triangle mesh (f32, mm after scaling) and small vector helpers.
+
+use std::collections::HashMap;
+
+pub type V3 = [f32; 3];
+
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub v: Vec<V3>,
+    pub t: Vec<[u32; 3]>,
+}
+
+#[inline]
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+#[inline]
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+#[inline]
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+#[inline]
+pub fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}
+#[inline]
+pub fn d(p: V3) -> [f64; 3] {
+    [p[0] as f64, p[1] as f64, p[2] as f64]
+}
+
+/// Collects triangles (9 floats) into an indexed mesh, welding vertices with
+/// exactly equal coordinates (-0.0 counts as 0.0).
+#[derive(Default)]
+pub struct Welder {
+    map: HashMap<[u32; 3], u32>,
+    pub mesh: Mesh,
+}
+
+impl Welder {
+    pub fn vertex(&mut self, p: V3) -> u32 {
+        let p = p.map(|x| if x == 0.0 { 0.0 } else { x });
+        let key = p.map(f32::to_bits);
+        let v = &mut self.mesh.v;
+        *self.map.entry(key).or_insert_with(|| {
+            v.push(p);
+            (v.len() - 1) as u32
+        })
+    }
+    pub fn tri(&mut self, t: &[f32; 9]) {
+        let ids = [0, 1, 2].map(|k| self.vertex([t[3 * k], t[3 * k + 1], t[3 * k + 2]]));
+        self.mesh.t.push(ids);
+    }
+    pub fn finish(self) -> Mesh {
+        self.mesh
+    }
+}
+
+impl Mesh {
+    pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for t in &self.t {
+            for &i in t {
+                let p = self.v[i as usize];
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k] as f64);
+                    hi[k] = hi[k].max(p[k] as f64);
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    pub fn size(&self) -> [f64; 3] {
+        let (lo, hi) = self.bounds();
+        [0, 1, 2].map(|k| (hi[k] - lo[k]).max(0.0))
+    }
+
+    /// Scale by `s` about the origin.
+    pub fn scale(&mut self, s: f64) {
+        for p in &mut self.v {
+            for x in p.iter_mut() {
+                *x = (*x as f64 * s) as f32;
+            }
+        }
+    }
+
+    /// Move so the bounding box min corner is at the origin.
+    pub fn to_origin(&mut self) {
+        let (lo, _) = self.bounds();
+        for p in &mut self.v {
+            for k in 0..3 {
+                p[k] = (p[k] as f64 - lo[k]) as f32;
+            }
+        }
+    }
+
+    /// Signed volume (positive for a closed outward-facing surface).
+    pub fn volume(&self) -> f64 {
+        self.t.iter().map(|t| {
+            let [a, b, c] = t.map(|i| d(self.v[i as usize]));
+            dot(a, cross(b, c)) / 6.0
+        }).sum()
+    }
+
+    pub fn area(&self) -> f64 {
+        self.t.iter().map(|t| tri_area(self, t)).sum()
+    }
+
+    /// Binary STL.
+    pub fn to_stl(&self, header: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(84 + 50 * self.t.len());
+        let mut hdr = [0u8; 80];
+        let h = header.as_bytes();
+        hdr[..h.len().min(80)].copy_from_slice(&h[..h.len().min(80)]);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&(self.t.len() as u32).to_le_bytes());
+        for t in &self.t {
+            let [a, b, c] = t.map(|i| self.v[i as usize]);
+            let n = cross(sub(d(b), d(a)), sub(d(c), d(a)));
+            let l = norm(n).max(1e-30);
+            for v in [n.map(|x| (x / l) as f32), a, b, c] {
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
+        out
+    }
+}
+
+pub fn tri_area(m: &Mesh, t: &[u32; 3]) -> f64 {
+    let [a, b, c] = t.map(|i| d(m.v[i as usize]));
+    norm(cross(sub(b, a), sub(c, a))) / 2.0
+}

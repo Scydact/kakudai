@@ -3,7 +3,20 @@
 Split large statue-like 3D models into printer-sized parts with connectors (pins, pegs), in Rust,
 for the browser (WASM), command line and desktop.
 
-Status: research and M0 (geometry kernel benchmark). See `docs/RESEARCH.md` and `docs/M0_BENCHMARK.md`.
+Status: M1 (load, repair, scale, axis-only split, outputs). See `docs/RESEARCH.md`,
+`docs/M0_BENCHMARK.md` and `docs/M1.md`.
+
+## Use
+```
+cargo run --release -p kakudai -- split MODEL.stl --size 400 --printer "Bambu Lab P1S"
+cargo run --release -p kakudai -- split MODEL.ply --units m --bed 220x220x250 -o out/
+cargo run --release -p kakudai -- printers bambu
+```
+Inputs: STL, OBJ, PLY, 3MF. Outputs: `parts/*.stl`, `plates/*.3mf`, `project.3mf` (Bambu Studio /
+OrcaSlicer, with a printer), `assembly.txt`, `report.json`, `settings.json`.
+
+Some modules are copied from [revit2print](https://github.com/Scydact/revit2print) (same author and
+license): STL reader, printer list, 3MF writer, ZIP writer, plate packing.
 
 ## Benchmark
 ```

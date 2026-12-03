@@ -244,6 +244,9 @@ connector placement), `parry3d` (Apache, queries), `meshopt` (MIT/Apache, simpli
 - 2026-12-03: 3MF infill-percent modifiers are part of the later car-shell feature, not M2.
 - Open: accept `manifold-rust` as the kernel if M0 benchmarks are fine.
 - 2026-12-03: Chopper paper read in full; section 2 updated with its exact method and weights.
+- 2026-12-03: `manifold-rust` accepted as the kernel (M0). Engine chosen once per model from
+  kakudai's own self-intersection scan (faster than Manifold's on clean meshes). See `docs/M1.md`.
+- 2026-12-03: `zip` crate (deflate via flate2 rust backend) added for 3MF input, per user.
 
 ## Sources
 - Chopper paper (read in full): https://gfx.cs.princeton.edu/pubs/Luo_2012_CPM/chopper.pdf
