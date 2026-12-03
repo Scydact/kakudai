@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/orient", "crates/core", "crates/cli", "crates/wasm", "crates/bench", "crates/bench-wasm"]
+members = ["crates/orient", "crates/core", "crates/cli", "crates/wasm", "crates/desktop", "crates/bench", "crates/bench-wasm"]
 
 [profile.release]
 opt-level = 3

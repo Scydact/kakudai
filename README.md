@@ -14,6 +14,10 @@ python3 tools/serve.py    # http://localhost:8077
 ```
 Drop a model, set the size and printer, Split, Download ZIP. Desktop browsers with WebGL.
 
+## Desktop app
+`kakudai-desktop` embeds the web app, serves it locally and opens your browser; splits run natively
+(all threads, no WebAssembly memory limit). See `docs/DESKTOP.md`.
+
 ## Command line
 ```
 cargo run --release -p kakudai -- split MODEL.stl --size 400 --printer "Bambu Lab P1S"

@@ -1,0 +1,58 @@
+# On a version tag (git tag v0.1.0 && git push --tags): builds the CLI and the
+# desktop app (web app embedded, native pipeline) for Windows and Linux and
+# attaches them to a GitHub Release. Pattern from revit2print.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            ext: .exe
+            name: windows-x64
+          - os: ubuntu-latest
+            ext: ""
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen CLI (same version as Cargo.lock)
+        run: |
+          V=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          wasm-bindgen --version 2>/dev/null | grep -q "$V" || cargo install wasm-bindgen-cli --version "$V" --locked
+      - name: Build the web app (embedded in the desktop app)
+        run: ./build_web.sh
+      - run: cargo build --release -p kakudai -p kakudai-desktop
+      - name: Package
+        run: |
+          mkdir -p out
+          cp target/release/kakudai${{ matrix.ext }} out/kakudai-${{ matrix.name }}${{ matrix.ext }}
+          cp target/release/kakudai-desktop${{ matrix.ext }} out/kakudai-desktop-${{ matrix.name }}${{ matrix.ext }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: out/*

@@ -26,8 +26,79 @@ let model = null; // {name, bytes}
 
 const post = (m, t) => self.postMessage(m, t || []);
 
+// ---- native backend: kakudai-desktop serves the page with ?token=... ----
+let native = null; // {token}
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), "X-Kakudai-Token": native.token } });
+  if (!r.ok) throw new Error(await r.text());
+  return r;
+}
+function parseBlob(buf) {
+  const dv = new DataView(buf);
+  const jl = dv.getUint32(0, true);
+  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, jl)));
+  let o = 4 + jl;
+  const meshes = [];
+  while (o < buf.byteLength) {
+    const np = dv.getUint32(o, true), ni = dv.getUint32(o + 4, true);
+    o += 8;
+    const positions = new Float32Array(buf.slice(o, o + 4 * np));
+    o += 4 * np;
+    const indices = new Uint32Array(buf.slice(o, o + 4 * ni));
+    o += 4 * ni;
+    meshes.push({ positions, indices });
+  }
+  return { json, meshes };
+}
+async function nativeMessage(p) {
+  if (p.cmd === "init") {
+    const info = await (await api("/api/info")).json();
+    post({ ready: true, mode: `native, ${info.threads} threads`, printers: info.printers, defaults: info.defaults, defaultPrinter: info.defaultPrinter });
+  } else if (p.cmd === "load" || p.cmd === "example") {
+    const r = p.cmd === "example"
+      ? await api(`/api/example?which=${encodeURIComponent(p.which || "spot")}`, { method: "POST" })
+      : await api("/api/load", { method: "POST", headers: { "X-Name": p.name }, body: p.bytes });
+    const { json, meshes } = parseBlob(await r.arrayBuffer());
+    const m = meshes[0];
+    post({ loaded: true, name: json.name, info: json, positions: m.positions, indices: m.indices }, [m.positions.buffer, m.indices.buffer]);
+  } else if (p.cmd === "split") {
+    let seen = 0, running = true;
+    const poll = (async () => {
+      while (running) {
+        await new Promise((r) => setTimeout(r, 300));
+        try {
+          const lines = await (await api(`/api/log?from=${seen}`)).json();
+          seen += lines.length;
+          for (const l of lines) post({ log: l });
+        } catch (_) {}
+      }
+    })();
+    try {
+      const r = await api("/api/split", { method: "POST", body: JSON.stringify(p.settings) });
+      const { json, meshes } = parseBlob(await r.arrayBuffer());
+      running = false;
+      await poll;
+      post({ done: true, report: json.report, parts: meshes, files: json.files, seconds: json.seconds }, meshes.flatMap((m) => [m.positions.buffer, m.indices.buffer]));
+    } finally {
+      running = false;
+    }
+  } else if (p.cmd === "zip") {
+    const zip = new Uint8Array(await (await api(`/api/zip?root=${encodeURIComponent(p.root)}`)).arrayBuffer());
+    post({ zip }, [zip.buffer]);
+  }
+}
+
 self.onmessage = async (ev) => {
   const p = ev.data;
+  if (p.cmd === "init" && p.token) native = { token: p.token };
+  if (native) {
+    try {
+      await nativeMessage(p);
+    } catch (e) {
+      post({ error: String((e && e.message) || e) });
+    }
+    return;
+  }
   try {
     if (!job) {
       await load();

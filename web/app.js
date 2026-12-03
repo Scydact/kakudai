@@ -38,7 +38,8 @@ worker.onerror = (e) => {
   setBusy(false);
   status("Worker failed to start: " + (e.message || e), true);
 };
-worker.postMessage({ cmd: "init" });
+// kakudai-desktop opens the page with ?token=...: the worker then uses the native pipeline
+worker.postMessage({ cmd: "init", token: new URLSearchParams(location.search).get("token") });
 
 function onReady(m) {
   printers = m.printers;
