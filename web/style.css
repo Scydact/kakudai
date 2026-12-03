@@ -80,6 +80,9 @@ input, select {
 }
 input[type=checkbox] { padding: 0; }
 .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.row3 label, .row2 label { min-width: 0; }
+.row3 input, .row2 input { width: 100%; }
 .hint { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
 .small { font-size: 12px; }
 #view { position: relative; background: var(--view); min-width: 0; }

@@ -52,6 +52,7 @@ pub fn default_printer() -> String {
 pub fn example_stl(which: &str) -> Vec<u8> {
     match which {
         "figure" => kakudai_core::example::example_stl(),
+        "car" => kakudai_core::cut::from_manifold(&kakudai_core::example::car_shell(2.0)).to_stl("kakudai car shell example"),
         _ => kakudai_core::example::spot_stl(),
     }
 }

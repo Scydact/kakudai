@@ -21,10 +21,14 @@ split options:
   --bed WxDxH          generic print volume in mm instead of a printer
   --margin MM          free border around parts on the bed (default 2)
   --settings FILE      read settings JSON (as written by a previous run)
-  --connector K        dowel (separate pins, default), plug (printed pegs) or none
+  --connector K        dowel (separate pins, default), plug (printed pegs), lip (lap joint
+                       for thin shells such as car bodies) or none
   --pin MM             fixed pin diameter (default: 5, 4, 3 or 1.75 per face)
   --clearance MM       radial hole clearance (default 0.2)
   --no-engrave         do not engrave part names on cut faces
+  --joint-infill PCT   project 3MF: infill percent in a zone around each cut
+  --joint-walls N      project 3MF: wall loops in that zone
+  --shell              thin shells (car bodies): lip joints, 100% infill and 4 walls at joints
   --no-coupon          do not write the fit-test coupon
   --fast               axis cuts at even spacing (no search)
   --beam N             beam width of the cut search (default 4; 1 = greedy)
@@ -92,6 +96,7 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 s.connectors.kind = match args.next().as_deref() {
                     Some("dowel") => Kind::Dowel,
                     Some("plug") => Kind::Plug,
+                    Some("lip") => Kind::Lip,
                     Some("none") => Kind::None,
                     _ => return Err("--connector needs dowel, plug or none".into()),
                 }
@@ -99,6 +104,13 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--pin" => s.connectors.diameter_mm = Some(num(args.next(), "--pin")?),
             "--clearance" => s.connectors.clearance_mm = num(args.next(), "--clearance")?,
             "--no-engrave" => s.connectors.engrave = false,
+            "--joint-infill" => s.connectors.joint_infill_percent = Some(num(args.next(), "--joint-infill")? as u32),
+            "--joint-walls" => s.connectors.joint_wall_loops = Some(num(args.next(), "--joint-walls")? as u32),
+            "--shell" => {
+                s.connectors.kind = Kind::Lip;
+                s.connectors.joint_infill_percent = Some(100);
+                s.connectors.joint_wall_loops = Some(4);
+            }
             "--no-coupon" => s.connectors.coupon = false,
             "--fast" => s.search.mode = kakudai_core::search::Mode::Axis,
             "--beam" => s.search.beam_width = num(args.next(), "--beam")? as usize,

@@ -32,6 +32,37 @@ pub fn example_stl() -> Vec<u8> {
     crate::cut::from_manifold(&example()).to_stl("kakudai example")
 }
 
+/// Car-body-like thin shell: hull of spheres with a 2 mm wall (same centres,
+/// radius minus the wall), open at the bottom; about 600 x 240 x 150 mm.
+pub fn car_shell(wall: f64) -> Manifold {
+    // (x, y, z, r): hood, cabin, boot, along both sides
+    let spheres = [
+        (60.0, 70.0, 40.0, 40.0), (60.0, 170.0, 40.0, 40.0),
+        (200.0, 60.0, 60.0, 60.0), (200.0, 180.0, 60.0, 60.0),
+        (300.0, 70.0, 85.0, 65.0), (300.0, 170.0, 85.0, 65.0),
+        (420.0, 60.0, 60.0, 60.0), (420.0, 180.0, 60.0, 60.0),
+        (540.0, 70.0, 45.0, 45.0), (540.0, 170.0, 45.0, 45.0),
+    ];
+    let hull = |grow: f64| {
+        let pts: Vec<Vec3> = spheres
+            .iter()
+            .flat_map(|&(x, y, z, r)| {
+                let s = Manifold::sphere(r + grow, 48).translate(Vec3::new(x, y, z));
+                let g = s.get_mesh_gl(0);
+                g.vert_properties.chunks_exact(g.num_prop as usize).map(|c| Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64)).collect::<Vec<_>>()
+            })
+            .collect();
+        Manifold::hull(&pts)
+    };
+    let shell = hull(0.0).difference(&hull(-wall));
+    // open bottom
+    let (lo, hi) = crate::cut::bbox(&shell);
+    let cut = Manifold::cube(Vec3::new(hi[0] - lo[0] + 20.0, hi[1] - lo[1] + 20.0, 40.0 - lo[2]), false).translate(Vec3::new(lo[0] - 10.0, lo[1] - 10.0, lo[2] - 1.0));
+    let m = shell.difference(&cut);
+    let (lo, _) = crate::cut::bbox(&m);
+    m.translate(Vec3::new(-lo[0], -lo[1], -lo[2]))
+}
+
 const SPOT_OBJ: &[u8] = include_bytes!("../assets/spot/spot_triangulated.obj");
 
 /// Spot the cow (Keenan Crane, public domain), Z up, smoothed (Manifold
@@ -54,6 +85,16 @@ pub fn spot_stl() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn car_shell_is_thin() {
+        let m = super::car_shell(2.0);
+        assert_eq!(m.status(), manifold_rust::types::Error::NoError);
+        assert_eq!(m.decompose().len(), 1);
+        let s = crate::cut::size_of(&m);
+        println!("car shell {s:?}, {} tris, {:.0} cm3", m.num_tri(), m.volume() / 1000.0);
+        assert!(s[0] > 550.0 && s[2] > 100.0);
+    }
+
+    #[test]
     fn spot_is_closed_and_upright() {
         let t = std::time::Instant::now();
         let m = super::spot(3);
@@ -73,5 +114,15 @@ mod tests {
         assert_eq!(m.decompose().len(), 1);
         let s = crate::cut::size_of(&m);
         assert!(s[2] > 500.0 && s[2] < 700.0, "{s:?}");
+    }
+}
+
+#[cfg(test)]
+mod write_car {
+    /// KAKUDAI_CAR=out.stl cargo test --release -p kakudai-core write_car
+    #[test]
+    fn write_car() {
+        let Ok(p) = std::env::var("KAKUDAI_CAR") else { return };
+        std::fs::write(p, crate::cut::from_manifold(&super::car_shell(2.0)).to_stl("car")).unwrap();
     }
 }

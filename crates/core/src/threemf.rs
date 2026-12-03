@@ -33,14 +33,23 @@ pub struct Obj<'a> {
     pub rot: bool,
     /// 1-based plate number
     pub plate: usize,
+    /// modifier volumes (same coordinates as `tris`) with per-volume print
+    /// settings, project 3MF only (Bambu Studio / OrcaSlicer `modifier_part`)
+    pub modifiers: Vec<Vec<Tri>>,
+    pub modifier_settings: Vec<(String, String)>,
 }
 
 /// Indexed mesh in local coordinates (min corner at the origin, rotation applied).
 fn local_mesh(o: &Obj) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let mut map: HashMap<[u32; 3], u32> = HashMap::with_capacity(o.tris.len());
+    local_tris(o, o.tris)
+}
+
+/// Any triangles in the local coordinates of object `o`.
+fn local_tris(o: &Obj, tris: &[Tri]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let mut map: HashMap<[u32; 3], u32> = HashMap::with_capacity(tris.len());
     let mut v: Vec<[f32; 3]> = vec![];
-    let mut t: Vec<[u32; 3]> = Vec::with_capacity(o.tris.len());
-    for tri in o.tris {
+    let mut t: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
+    for tri in tris {
         let ids = tri.map(|p| {
             let q = [p[0] as f64 - o.min[0], p[1] as f64 - o.min[1], p[2] as f64 - o.min[2]];
             let q = if o.rot { [q[1], o.size[0] - q[0], q[2]] } else { q };
@@ -174,28 +183,54 @@ pub fn project_3mf(objs: &[Obj], n_plates: usize, first: usize, printer: &Printe
     let _ = writeln!(main, " <metadata name=\"Application\">BambuStudio-02.00.00.00</metadata>\n <metadata name=\"BambuStudio:3mfVersion\">1</metadata>\n <metadata name=\"Title\">{}</metadata>\n <metadata name=\"Designer\">kakudai</metadata>\n <resources>", esc(title));
     let mut build = format!(" <build p:UUID=\"{}\">\n", uuid(0xb0, 0));
     let mut cfg = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    let mut obj_ids = vec![];
+    let mut next_id = 1usize;
     for (i, o) in objs.iter().enumerate() {
         let k = i + 1;
-        let (mesh_id, obj_id) = (2 * k - 1, 2 * k);
+        // ids: the part mesh, then its modifier meshes, then the object holding them
+        let mesh_id = next_id;
+        let mod_ids: Vec<usize> = (0..o.modifiers.len()).map(|j| mesh_id + 1 + j).collect();
+        let obj_id = mesh_id + 1 + o.modifiers.len();
+        next_id = obj_id + 1;
+        obj_ids.push(obj_id);
         let path = format!("3D/Objects/object_{k}.model");
         let (v, t) = local_mesh(o);
         let mut om = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" {ns}>\n <metadata name=\"BambuStudio:3mfVersion\">1</metadata>\n <resources>\n");
-        let _ = writeln!(om, "  <object id=\"{mesh_id}\" p:UUID=\"{}\" type=\"model\">", uuid(0x81, k));
+        let _ = writeln!(om, "  <object id=\"{mesh_id}\" p:UUID=\"{}\" type=\"model\">", uuid(0x81, mesh_id));
         mesh_xml(&mut om, &v, &t, "   ");
-        om.push_str("  </object>\n </resources>\n <build/>\n</model>\n");
+        om.push_str("  </object>\n");
+        for (j, mt) in o.modifiers.iter().enumerate() {
+            let (mv, mtr) = local_tris(o, mt);
+            let _ = writeln!(om, "  <object id=\"{}\" p:UUID=\"{}\" type=\"model\">", mod_ids[j], uuid(0x81, mod_ids[j]));
+            mesh_xml(&mut om, &mv, &mtr, "   ");
+            om.push_str("  </object>\n");
+        }
+        om.push_str(" </resources>\n <build/>\n</model>\n");
         z.add_deflated(&path, om.as_bytes(), LEVEL);
         let _ = writeln!(rels, " <Relationship Target=\"/{path}\" Id=\"rel-{k}\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>");
-        let _ = writeln!(main, "  <object id=\"{obj_id}\" p:UUID=\"{}\" type=\"model\">\n   <components>\n    <component p:path=\"/{path}\" objectid=\"{mesh_id}\" p:UUID=\"{}\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/>\n   </components>\n  </object>", uuid(0x61, k), uuid(0xb2, k));
+        let _ = writeln!(main, "  <object id=\"{obj_id}\" p:UUID=\"{}\" type=\"model\">\n   <components>", uuid(0x61, k));
+        for cid in std::iter::once(mesh_id).chain(mod_ids.iter().copied()) {
+            let _ = writeln!(main, "    <component p:path=\"/{path}\" objectid=\"{cid}\" p:UUID=\"{}\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/>", uuid(0xb2, cid));
+        }
+        main.push_str("   </components>\n  </object>\n");
         let (ox, oy) = plate_offset(o.plate, n_plates, bed);
         let _ = writeln!(build, "  <item objectid=\"{obj_id}\" p:UUID=\"{}\" transform=\"1 0 0 0 1 0 0 0 1 {} {} 0\" printable=\"1\"/>", uuid(0xb1, k), (ox + o.x) as f32, (oy + o.y) as f32);
         let name = esc(&o.name);
-        let _ = writeln!(cfg, "  <object id=\"{obj_id}\">\n    <metadata key=\"name\" value=\"{name}\"/>\n    <metadata key=\"extruder\" value=\"1\"/>\n    <part id=\"{mesh_id}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{name}\"/>\n      <metadata key=\"matrix\" value=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\"/>\n    </part>\n  </object>");
+        let _ = writeln!(cfg, "  <object id=\"{obj_id}\">\n    <metadata key=\"name\" value=\"{name}\"/>\n    <metadata key=\"extruder\" value=\"1\"/>\n    <part id=\"{mesh_id}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{name}\"/>\n      <metadata key=\"matrix\" value=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\"/>\n    </part>");
+        for (j, mid) in mod_ids.iter().enumerate() {
+            let _ = writeln!(cfg, "    <part id=\"{mid}\" subtype=\"modifier_part\">\n      <metadata key=\"name\" value=\"{name} joint {}\"/>\n      <metadata key=\"matrix\" value=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\"/>", j + 1);
+            for (key, val) in &o.modifier_settings {
+                let _ = writeln!(cfg, "      <metadata key=\"{}\" value=\"{}\"/>", esc(key), esc(val));
+            }
+            cfg.push_str("    </part>\n");
+        }
+        cfg.push_str("  </object>\n");
     }
     for p in 1..=n_plates {
         let _ = writeln!(cfg, "  <plate>\n    <metadata key=\"plater_id\" value=\"{p}\"/>\n    <metadata key=\"plater_name\" value=\"Plate {}\"/>\n    <metadata key=\"locked\" value=\"false\"/>", first + p - 1);
         for (i, o) in objs.iter().enumerate() {
             if o.plate == p {
-                let _ = writeln!(cfg, "    <model_instance>\n      <metadata key=\"object_id\" value=\"{}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n    </model_instance>", 2 * (i + 1));
+                let _ = writeln!(cfg, "    <model_instance>\n      <metadata key=\"object_id\" value=\"{}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n    </model_instance>", obj_ids[i]);
             }
         }
         cfg.push_str("  </plate>\n");
@@ -225,7 +260,7 @@ mod tests {
     #[test]
     fn project_config_names_printer_presets() {
         let tris = [[[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        let o = super::Obj { name: "P01".into(), tris: &tris, min: [0.0; 3], size: [1.0, 1.0, 0.0], x: 5.0, y: 5.0, rot: false, plate: 1 };
+        let o = super::Obj { name: "P01".into(), tris: &tris, min: [0.0; 3], size: [1.0, 1.0, 0.0], x: 5.0, y: 5.0, rot: false, plate: 1, modifiers: vec![], modifier_settings: vec![] };
         let p = crate::printers::find("Bambu Lab P1S").unwrap();
         let c: serde_json::Value = serde_json::from_str(&super::project_config(p)).unwrap();
         assert_eq!(c["printer_settings_id"], "Bambu Lab P1S 0.4 nozzle");

@@ -26,6 +26,7 @@
       <div id="examplemenu" class="menulist" hidden>
         <button data-ex="spot">Spot the cow <span class="hint">by Keenan Crane, public domain</span></button>
         <button data-ex="figure">Seated figure <span class="hint">generated</span></button>
+        <button data-ex="car">Car body shell <span class="hint">generated, 2 mm wall</span></button>
       </div>
     </div>
     <input type="file" id="file" accept=".stl,.obj,.ply,.3mf" hidden>
@@ -77,12 +78,19 @@
       <label>Type<select id="kind">
         <option value="dowel">Dowel pins (separate)</option>
         <option value="plug">Printed pegs</option>
+        <option value="lip">Lap joint lips (thin shells)</option>
         <option value="none">None (glue only)</option>
       </select></label>
       <label>Pin diameter<select id="pin">
         <option value="">auto (5, 4, 3, 1.75 mm)</option><option>5</option><option>4</option><option>3</option><option>1.75</option>
       </select></label>
       <label>Clearance (mm)<input id="clearance" type="number" min="0" step="0.05" value="0.2"></label>
+      <label class="check"><input id="shell" type="checkbox"> Thin shell (car body): lips + strong joints</label>
+      <div class="row2">
+        <label>Joint infill %<input id="jinfill" type="number" min="0" max="100" step="5" placeholder="off"></label>
+        <label>Joint walls<input id="jwalls" type="number" min="1" max="20" step="1" placeholder="off"></label>
+      </div>
+      <div class="hint">Joint infill and walls go into the Bambu Studio / OrcaSlicer project file as modifier volumes around each cut.</div>
       <label class="check"><input id="engrave" type="checkbox" checked> Engrave part names</label>
       <label class="check"><input id="coupon" type="checkbox" checked> Fit-test coupon</label>
     </section>

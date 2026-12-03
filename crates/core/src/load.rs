@@ -536,7 +536,7 @@ mod tests {
     fn threemf_round_trip_with_transform() {
         use crate::threemf::{plate_3mf, Obj};
         let tris = [[[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        let o = Obj { name: "a".into(), tris: &tris, min: [0.0; 3], size: [1.0, 1.0, 0.0], x: 10.0, y: 20.0, rot: false, plate: 1 };
+        let o = Obj { name: "a".into(), tris: &tris, min: [0.0; 3], size: [1.0, 1.0, 0.0], x: 10.0, y: 20.0, rot: false, plate: 1, modifiers: vec![], modifier_settings: vec![] };
         let z = plate_3mf(&[o], "t");
         let (m, u) = load_3mf(&z).unwrap();
         assert_eq!(u, 1.0);

@@ -27,6 +27,9 @@ pub enum Kind {
     Dowel,
     /// frustum peg on the lower (-n) side, hole on the other
     Plug,
+    /// lap joint for thin shells: a band along the inside of the wall, fused
+    /// to the lower (-n) part, sliding into the other part
+    Lip,
     None,
 }
 
@@ -49,6 +52,15 @@ pub struct ConnSettings {
     pub engrave: bool,
     pub engrave_depth_mm: f64,
     pub coupon: bool,
+    /// lip joints: band width inward from the wall, and reach on each side of the cut
+    pub lip_width_mm: f64,
+    pub lip_length_mm: f64,
+    /// Joint reinforcement in the Bambu Studio / OrcaSlicer project 3MF: a
+    /// modifier volume around each cut (both sides, `joint_zone_mm` each way)
+    /// with this sparse infill percent and wall count. None = off.
+    pub joint_infill_percent: Option<u32>,
+    pub joint_wall_loops: Option<u32>,
+    pub joint_zone_mm: f64,
 }
 
 impl Default for ConnSettings {
@@ -65,6 +77,11 @@ impl Default for ConnSettings {
             engrave: true,
             engrave_depth_mm: 0.6,
             coupon: true,
+            lip_width_mm: 4.0,
+            lip_length_mm: 8.0,
+            joint_infill_percent: None,
+            joint_wall_loops: None,
+            joint_zone_mm: 15.0,
         }
     }
 }
@@ -84,10 +101,158 @@ pub struct Connector {
     pub above: usize,
 }
 
+pub struct Lip {
+    /// index into cuts
+    pub cut: usize,
+    /// band, both sides of the cut (fused to the lower part)
+    pub solid: Manifold,
+    /// clearance cut for the upper part
+    pub cutter: Manifold,
+}
+
 #[derive(Default)]
 pub struct Placement {
     pub connectors: Vec<Connector>,
+    pub lips: Vec<Lip>,
     pub warnings: Vec<String>,
+}
+
+/// Drop polygon vertices closer than `min` to the last kept one. Offsets leave
+/// edges of 0.001 to 0.05 mm, and extruding those gave coincident vertices
+/// (pinches) in Manifold's output (Tested).
+pub fn no_short_edges(polys: &Polygons, min: f64) -> Polygons {
+    polys
+        .iter()
+        .filter_map(|poly| {
+            let mut out: Vec<Vec2> = Vec::with_capacity(poly.len());
+            for &p in poly {
+                if out.last().is_none_or(|q: &Vec2| (p.x - q.x).hypot(p.y - q.y) >= min) {
+                    out.push(p);
+                }
+            }
+            while out.len() > 3 && (out[0].x - out[out.len() - 1].x).hypot(out[0].y - out[out.len() - 1].y) < min {
+                out.pop();
+            }
+            (out.len() >= 3).then_some(out)
+        })
+        .collect()
+}
+
+/// Joint modifier volumes for one part (node `leaf`): per cut it borders, a
+/// box around the cut face, `zone` mm each side, trimmed to the part's cell.
+pub fn joint_modifiers(sp: &Split, leaf: usize, part: &Manifold, zone: f64) -> Vec<Manifold> {
+    let (plo, phi) = crate::cut::bbox(part);
+    let mut out = vec![];
+    for (ci, c) in sp.cuts.iter().enumerate() {
+        let side = if sp.descends(leaf, c.below) {
+            c.below
+        } else if sp.descends(leaf, c.above) {
+            c.above
+        } else {
+            continue;
+        };
+        let b = sp.sections[ci].face.bounds();
+        if b.max.x < b.min.x {
+            continue;
+        }
+        let m = 5.0;
+        let size = Vec3::new(b.max.x - b.min.x + 2.0 * m, b.max.y - b.min.y + 2.0 * m, 2.0 * zone);
+        let bx = Manifold::cube(size, false).translate(Vec3::new(b.min.x - m, b.min.y - m, 0.0)).transform(&c.plane.to_world(-zone));
+        let piece = sp.clip_to_leaf(&bx, side, leaf, 0.0);
+        if piece.is_empty() {
+            continue;
+        }
+        let (lo, hi) = crate::cut::bbox(&piece);
+        if (0..3).all(|k| lo[k] <= phi[k] && hi[k] >= plo[k]) && piece.volume() > 1.0 {
+            out.push(piece);
+        }
+    }
+    out
+}
+
+/// Edges shared by more than two faces once vertices are merged by position
+/// (surfaces touching along an edge).
+pub fn pinched_edges(m: &Manifold) -> usize {
+    crate::cut::from_manifold(m).pinched_edges()
+}
+
+/// Lap joints for thin shells (see `Kind::Lip`). Per section island: inside =
+/// the island's convex hull minus the wall (works for closed rings and open
+/// U-strips); band = wall grown by the lip width, kept inside, then trimmed to
+/// what stays inside at every section level the lip reaches in the upper part.
+fn place_lips(sp: &Split, s: &ConnSettings) -> Placement {
+    let mut out = Placement::default();
+    let (w, l, c) = (s.lip_width_mm, s.lip_length_mm.min(crate::cut::SECTION_LEVELS.iter().cloned().fold(0.0, f64::max)), s.clearance_mm);
+    for (ci, cut) in sp.cuts.iter().enumerate() {
+        let sec = &sp.sections[ci];
+        let p = cut.plane;
+        for isl in sec.face.decompose() {
+            let hull = CrossSection::hull_cross_sections(std::slice::from_ref(&isl));
+            let inside = hull.difference(&isl);
+            let mut band = isl.offset(w).intersection(&inside);
+            for (h, lv) in &sec.levels {
+                if *h > 0.0 && *h <= l + 1e-9 {
+                    band = band.difference(&lv.offset(c));
+                }
+            }
+            // drop slivers
+            let band = band.offset(-0.4).offset(0.4);
+            if band.is_empty() || band.area() < w * w {
+                out.warnings.push(format!("cut {}: no room for a lip on an island of {:.0} mm²; glue only", cut.index, isl.area()));
+                continue;
+            }
+            // below the cut the band also covers the wall, so it fuses into the part;
+            // above the cut only the inside band (trimmed above) slides into the other part
+            // below the cut: the band grown 0.6 mm, so it overlaps into the wall and fuses
+            let mut fused = band.offset(0.6);
+            // stay inside the shell's outline at every level the lip reaches
+            let mut band = band;
+            for (h, lv) in &sec.levels {
+                if h.abs() <= l + 1e-9 {
+                    // 0.3 mm inside the outline: a lip edge exactly on the shell surface would
+                    // touch it along a line (a non-manifold pinch in the STL, Tested)
+                    let hl = CrossSection::hull_cross_sections(std::slice::from_ref(lv)).offset(-0.3);
+                    if *h < 0.0 {
+                        fused = fused.intersection(&hl);
+                    } else {
+                        band = band.intersection(&hl);
+                    }
+                }
+            }
+            if fused.is_empty() || band.is_empty() || band.area() < w * w {
+                out.warnings.push(format!("cut {}: the shell turns too sharply here for a lip; glue only", cut.index));
+                continue;
+            }
+            // Contours touching at a point extrude into a pinched solid (two surfaces
+            // sharing an edge; non-manifold in STL, Tested on the car shell). Clean the
+            // profiles (close, open) and retry with another radius until no pinch is left.
+            let mut made = None;
+            for r in [0.2, 0.33, 0.47, 0.61] {
+                let clean = |c: &CrossSection| c.offset(r).offset(-2.0 * r).offset(r);
+                let low = Manifold::extrude(&no_short_edges(&clean(&fused).to_polygons(), 0.1), l + 0.05, 0, 0.0, Vec2::new(1.0, 1.0)).transform(&p.to_world(-l));
+                // 0.1 mm smaller so its sides do not coincide with the lower block's
+                let high = Manifold::extrude(&no_short_edges(&clean(&band).offset(-0.1).to_polygons(), 0.1), l, 0, 0.0, Vec2::new(1.0, 1.0)).transform(&p.to_world(0.0));
+                let solid = low.union(&high);
+                if pinched_edges(&solid) == 0 {
+                    made = Some(solid);
+                    break;
+                }
+            }
+            let Some(solid) = made else {
+                out.warnings.push(format!("cut {}: lip geometry not clean on an island of {:.0} mm²; glue only", cut.index, isl.area()));
+                continue;
+            };
+
+            let cutter = Manifold::extrude(&band.offset(c).to_polygons(), l + c + 0.5, 0, 0.0, Vec2::new(1.0, 1.0)).transform(&p.to_world(-0.5));
+            let b = band.bounds();
+            let at = p.point((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, 0.0);
+            let below = sp.leaf_at(cut.below, p.point((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, -0.5));
+            let above = sp.leaf_at(cut.above, p.point((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, 0.5));
+            out.connectors.push(Connector { cut: cut.index, kind: Kind::Lip, diameter_mm: w, length_mm: 2.0 * l, at, below, above });
+            out.lips.push(Lip { cut: ci, solid, cutter });
+        }
+    }
+    out
 }
 
 /// Distance between segments p0-p1 and q0-q1.
@@ -189,6 +354,9 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
     let mut out = Placement::default();
     if s.kind == Kind::None {
         return out;
+    }
+    if s.kind == Kind::Lip {
+        return place_lips(sp, s);
     }
     let sizes: Vec<f64> = match s.diameter_mm {
         Some(d) => vec![d],
@@ -382,11 +550,31 @@ pub fn geometry(sp: &Split, pl: &Placement, s: &ConnSettings) -> HashMap<usize, 
                 let hr = g.depth + s.end_gap_mm;
                 hole(c.above, post(&p, l[0], l[1], -0.5, hr, r0 + s.clearance_mm - 0.5 * k, r0 + s.clearance_mm + k * hr), hr / (hr + 0.5));
             }
-            Kind::None => {}
+            Kind::None | Kind::Lip => {}
         }
     }
     for (id, m) in pegs {
         ops.entry(id).or_default().add.push(m);
+    }
+    for lip in &pl.lips {
+        let c = &sp.cuts[lip.cut];
+        let (lb, hb) = crate::cut::bbox(&lip.solid);
+        for leaf in sp.leaves(c.below) {
+            let piece = sp.clip_to_leaf(&lip.solid, c.below, leaf, 0.3);
+            if !piece.is_empty() && piece.volume() > 1e-3 {
+                ops.entry(leaf).or_default().add.push(piece);
+            }
+        }
+        for leaf in sp.leaves(c.above) {
+            // only parts near the lip
+            let near = sp.parts.iter().find(|(id, _)| *id == leaf).map(|(_, m)| {
+                let (pl, ph) = crate::cut::bbox(m);
+                (0..3).all(|k| pl[k] <= hb[k] && ph[k] >= lb[k])
+            });
+            if near == Some(true) {
+                ops.entry(leaf).or_default().sub.push(lip.cutter.clone());
+            }
+        }
     }
     ops
 }
@@ -429,6 +617,9 @@ pub fn pins(pl: &Placement) -> Option<Manifold> {
 /// Fit-test coupon for each pin size used: two blocks with a hole (or a plug
 /// and a hole) and, for dowels, a pin. Takes minutes to print.
 pub fn coupon(pl: &Placement, s: &ConnSettings) -> Option<Manifold> {
+    if s.kind == Kind::Lip {
+        return None;
+    }
     let mut ds: Vec<f64> = pl.connectors.iter().map(|c| c.diameter_mm).collect();
     ds.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ds.dedup();
@@ -676,5 +867,24 @@ mod tests {
             let r = m.difference(&e[id]);
             assert!(r.volume() < m.volume() - 1.0);
         }
+    }
+
+    #[test]
+    fn lips_on_thin_shell() {
+        let shell = crate::example::car_shell(2.0);
+        let sp = cut::split(&shell, [216.0, 216.0, 240.0], 50, &mut AxisChooser::default(), &mut |_| {}).unwrap();
+        let s = ConnSettings { kind: Kind::Lip, engrave: false, ..Default::default() };
+        let pl = place(&sp, &s);
+        assert!(!pl.lips.is_empty(), "{:?}", pl.warnings);
+        let ops = geometry(&sp, &pl, &s);
+        let mut added = 0.0;
+        for (id, m) in &sp.parts {
+            if let Some(o) = ops.get(id) {
+                let r = apply(m, &o.add, &o.sub);
+                assert_eq!(crate::cut::from_manifold(&r).pinched_edges(), 0, "part {id}");
+                added += r.volume() - m.volume();
+            }
+        }
+        assert!(added > 0.0, "lips should add material overall");
     }
 }

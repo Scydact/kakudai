@@ -170,6 +170,18 @@ pub fn resolve_bed(s: &Settings) -> Result<(Option<&'static Printer>, [f64; 3], 
 }
 
 /// Rotate for printing: none, X90 (old Y becomes up) or Y90 (old X becomes up).
+/// `x` turned and moved exactly like `orient(m, o)` moves `m`.
+fn orient_like(m: &Mesh, x: &Mesh, o: &str) -> Mesh {
+    let f = |p: [f32; 3]| match o {
+        "X90" => [p[0], -p[2], p[1]],
+        "Y90" => [p[2], p[1], -p[0]],
+        _ => p,
+    };
+    let turned = Mesh { v: m.v.iter().map(|&p| f(p)).collect(), t: m.t.clone() };
+    let (lo, _) = turned.bounds();
+    Mesh { v: x.v.iter().map(|&p| { let q = f(p); [0, 1, 2].map(|k| (q[k] as f64 - lo[k]) as f32) }).collect(), t: x.t.clone() }
+}
+
 fn orient(m: &Mesh, o: &str) -> Mesh {
     let f = |p: [f32; 3]| match o {
         "X90" => [p[0], -p[2], p[1]],
@@ -269,11 +281,10 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     // split
     // plugs stick out of the cut face: keep room for them on the bed
     let cs = &s.connectors;
-    let peg = if cs.kind == Kind::Plug {
-        let d = cs.diameter_mm.unwrap_or_else(|| cs.presets_mm.iter().cloned().fold(0.0, f64::max));
-        cs.depth_ratio * d
-    } else {
-        0.0
+    let peg = match cs.kind {
+        Kind::Plug => cs.depth_ratio * cs.diameter_mm.unwrap_or_else(|| cs.presets_mm.iter().cloned().fold(0.0, f64::max)),
+        Kind::Lip => cs.lip_length_mm,
+        _ => 0.0,
     };
     let split_bed = fit_bed.map(|x| x - peg);
     if split_bed.iter().any(|&x| x <= 0.0) {
@@ -336,11 +347,17 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     // connectors and engraved names
     let pl = connect::place(&sp, cs);
     warnings.extend(pl.warnings.iter().cloned());
+    let no_room = pl.warnings.iter().filter(|w| w.contains("no room for a pin")).count();
+    if cs.kind != Kind::Lip && no_room > 0 && pl.connectors.len() < no_room {
+        warnings.push("most cut faces are too thin for pins: for thin shells (car bodies) use lip joints (Thin shell, or --shell)".into());
+    }
     let ops = connect::geometry(&sp, &pl, cs);
     let (eng, eng_warn) = connect::engravings(&sp, &pl, cs, &leaf_name);
     warnings.extend(eng_warn);
     log(format!("connectors: {} ({:?})", pl.connectors.len(), cs.kind));
     let mut parts: Vec<(usize, Mesh, usize)> = vec![];
+    // joint modifier volumes per part, kept in the same coordinates as the part mesh
+    let mut mods: Vec<Vec<Mesh>> = vec![];
     let mut rotated: std::collections::HashSet<usize> = Default::default();
     let mut assembled: Vec<Mesh> = vec![];
     for &i in &order {
@@ -364,17 +381,29 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         // a part that only fits in its minimum-OBB frame is rotated into it for printing
         let mut mesh = cut::from_manifold(&m);
         assembled.push(mesh.clone());
+        let mut pm: Vec<Mesh> = if cs.joint_infill_percent.is_some() || cs.joint_wall_loops.is_some() {
+            connect::joint_modifiers(&sp, *id, &m, cs.joint_zone_mm).iter().map(cut::from_manifold).collect()
+        } else {
+            vec![]
+        };
         if !cut::fits(cut::size_of(&m), split_bed) && cut::fits_part(&m, split_bed) {
             let ob = cut::part_obb(&m);
             let a = ob.axes;
-            for v in mesh.v.iter_mut() {
+            let rot = |v: &mut [f32; 3]| {
                 let p = crate::mesh::d(*v);
                 *v = [0, 1, 2].map(|k| crate::mesh::dot(p, a[k]) as f32);
-            }
+            };
+            mesh.v.iter_mut().for_each(rot);
+            let (lo, _) = mesh.bounds();
             mesh.to_origin();
+            for x in pm.iter_mut() {
+                x.v.iter_mut().for_each(rot);
+                x.v.iter_mut().for_each(|v| *v = [0, 1, 2].map(|k| (v[k] as f64 - lo[k]) as f32));
+            }
             rotated.insert(*id);
         }
         parts.push((*id, mesh, m.decompose().len()));
+        mods.push(pm);
     }
     clk.lap("connectors", log);
     let mut node_name: HashMap<usize, Vec<String>> = HashMap::new();
@@ -410,6 +439,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
             sizes.dedup();
             match v[0].kind {
                 Kind::Dowel => format!(", {} pin(s) Ø{} mm x {} mm", v.len(), sizes.join("/"), crate::g(v[0].length_mm)),
+                Kind::Lip => format!(", {} lip(s) {} mm wide (slide the lip of the lower part into the upper part, glue)", v.len(), crate::g(v[0].diameter_mm)),
                 _ => format!(", {} plug(s) Ø{} mm", v.len(), sizes.join("/")),
             }
         }
@@ -417,10 +447,13 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     let assembly: Vec<String> = assembly.into_iter().zip(sp.cuts.iter().rev()).map(|(a, c)| a + &pin_text(c.index)).collect();
 
     // orient and pack
+    let mut printed_mods: Vec<Vec<Mesh>> = vec![];
     let printed: Vec<(Mesh, &'static str)> = parts
         .iter()
-        .map(|(id, m, _)| {
+        .enumerate()
+        .map(|(pi, (id, m, _))| {
             let o = choose_orientation(m.size(), fit_bed);
+            printed_mods.push(mods[pi].iter().map(|x| orient_like(m, x, o)).collect());
             let label = if rotated.contains(id) {
                 match o {
                     "X90" => "OBB X90",
@@ -452,21 +485,33 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     for (i, ((id, _, bodies), (m, o))) in parts.iter().zip(&printed).enumerate() {
         files.push((format!("parts/{}.stl", names[i]), m.to_stl(&format!("kakudai {}", names[i]))));
         infos.push(PartInfo { name: names[i].clone(), node: *id, orientation: o, size_mm: m.size(), volume_mm3: m.volume(), triangles: m.t.len(), bodies: *bodies, plate: place[i].0 });
+        let pe = m.pinched_edges();
+        if pe > 0 {
+            warnings.push(format!("{}: {pe} edges where surfaces touch (non-manifold in the STL); slicers usually repair this", names[i]));
+        }
         if *bodies > 1 {
             warnings.push(format!("{} has {} separate bodies", names[i], bodies));
         }
     }
     let tris: Vec<Vec<Tri>> = printed.iter().map(|(m, _)| m.t.iter().map(|t| t.map(|j| m.v[j as usize])).collect()).collect();
+    let mut mod_settings: Vec<(String, String)> = vec![];
+    if let Some(p) = cs.joint_infill_percent {
+        mod_settings.push(("sparse_infill_density".into(), format!("{p}%")));
+    }
+    if let Some(w) = cs.joint_wall_loops {
+        mod_settings.push(("wall_loops".into(), w.to_string()));
+    }
+    let mod_tris: Vec<Vec<Vec<Tri>>> = printed_mods.iter().map(|ms| ms.iter().map(|m| m.t.iter().map(|t| t.map(|j| m.v[j as usize])).collect()).collect()).collect();
     let objs: Vec<Obj> = (0..parts.len())
         .map(|i| {
             let (plate, x, y, rot) = place[i];
-            Obj { name: names[i].clone(), tris: &tris[i], min: [0.0; 3], size: printed[i].0.size(), x, y, rot, plate }
+            Obj { name: names[i].clone(), tris: &tris[i], min: [0.0; 3], size: printed[i].0.size(), x, y, rot, plate, modifiers: mod_tris[i].clone(), modifier_settings: mod_settings.clone() }
         })
         .collect();
     let stem = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = stem.rsplit_once('.').map(|(a, _)| a).unwrap_or(stem);
     for p in 1..=plates.len() {
-        let on: Vec<Obj> = objs.iter().filter(|o| o.plate == p).map(|o| Obj { name: o.name.clone(), tris: o.tris, min: o.min, size: o.size, x: o.x - origin[0], y: o.y - origin[1], rot: o.rot, plate: 1 }).collect();
+        let on: Vec<Obj> = objs.iter().filter(|o| o.plate == p).map(|o| Obj { name: o.name.clone(), tris: o.tris, min: o.min, size: o.size, x: o.x - origin[0], y: o.y - origin[1], rot: o.rot, plate: 1, modifiers: vec![], modifier_settings: vec![] }).collect();
         files.push((format!("plates/plate_{p:02}.3mf"), threemf::plate_3mf(&on, &format!("{stem} plate {p}"))));
     }
     if let Some(pr) = printer {
@@ -475,7 +520,7 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         for c in 0..chunks {
             let first = c * threemf::MAX_PLATES + 1;
             let last = (first + threemf::MAX_PLATES - 1).min(n);
-            let on: Vec<Obj> = objs.iter().filter(|o| o.plate >= first && o.plate <= last).map(|o| Obj { name: o.name.clone(), tris: o.tris, min: o.min, size: o.size, x: o.x, y: o.y, rot: o.rot, plate: o.plate - first + 1 }).collect();
+            let on: Vec<Obj> = objs.iter().filter(|o| o.plate >= first && o.plate <= last).map(|o| Obj { name: o.name.clone(), tris: o.tris, min: o.min, size: o.size, x: o.x, y: o.y, rot: o.rot, plate: o.plate - first + 1, modifiers: o.modifiers.clone(), modifier_settings: o.modifier_settings.clone() }).collect();
             let fname = if chunks == 1 { "project.3mf".to_string() } else { format!("project_{first:02}-{last:02}.3mf") };
             files.push((fname, threemf::project_3mf(&on, last - first + 1, first, pr, stem)));
         }

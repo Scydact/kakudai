@@ -85,7 +85,7 @@ function setBusy(b, text) {
 const fmt = (x, d = 0) => Number(x).toFixed(d);
 
 // ---------- settings ----------
-const FIELDS = ["size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "engrave", "coupon"];
+const FIELDS = ["size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon"];
 function saveSettings() {
   const o = {};
   for (const f of FIELDS) {
@@ -107,6 +107,19 @@ function restoreSettings() {
   }
   $("bedrow").hidden = !$("custombed").checked;
 }
+// thin-shell preset: lips, and 100% infill with 4 walls around the joints
+$("shell").addEventListener("change", () => {
+  if ($("shell").checked) {
+    $("kind").value = "lip";
+    $("jinfill").value = 100;
+    $("jwalls").value = 4;
+  } else {
+    if ($("kind").value === "lip") $("kind").value = "dowel";
+    $("jinfill").value = "";
+    $("jwalls").value = "";
+  }
+  saveSettings();
+});
 for (const f of FIELDS) {
   $(f).addEventListener("change", () => {
     $("bedrow").hidden = !$("custombed").checked;
@@ -151,6 +164,9 @@ function settingsJson() {
   s.connectors.clearance_mm = parseFloat($("clearance").value) || 0;
   s.connectors.engrave = $("engrave").checked;
   s.connectors.coupon = $("coupon").checked;
+  const ji = parseInt($("jinfill").value), jw = parseInt($("jwalls").value);
+  s.connectors.joint_infill_percent = ji >= 0 ? ji : null;
+  s.connectors.joint_wall_loops = jw > 0 ? jw : null;
   return s;
 }
 
@@ -331,6 +347,7 @@ function showParts(parts, report) {
   // connectors
   const pinMat = new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.4, emissive: 0x222222 });
   for (const c of report.connectors) {
+    if (c.kind === "lip") continue; // lips are part of the meshes
     const cut = report.cuts[c.cut - 1];
     const n = new THREE.Vector3(...cut.plane.n);
     const len = c.length_mm;
@@ -753,7 +770,7 @@ function showReport(rep, seconds) {
     tb.appendChild(tr);
   });
   const pins = rep.connectors.length;
-  const kind = rep.connectors[0] ? (rep.connectors[0].kind === "plug" ? "pegs" : "pins") : "connectors";
+  const kind = rep.connectors[0] ? { plug: "pegs", lip: "lips", dowel: "pins" }[rep.connectors[0].kind] || "connectors" : "connectors";
   $("summary").textContent = `${rep.parts.length} parts on ${rep.plates} plate(s), ${rep.cuts.length} cuts, ${pins} ${kind}. ${fmt(seconds, 1)} s.`;
   const as = $("assembly");
   as.innerHTML = "";
@@ -849,7 +866,11 @@ function loadExample(which) {
   setBusy(true, "Making the example");
   // examples come Z-up; Spot is about 1.7 units long, give it a size that needs a few parts
   $("up").value = "z";
-  $("size").value = which === "figure" ? 520 : 450;
+  $("size").value = which === "figure" ? 520 : which === "car" ? "" : 450;
+  if (which === "car") {
+    $("shell").checked = true;
+    $("shell").dispatchEvent(new Event("change"));
+  }
   saveSettings();
   if (which === "spot") log("Spot the cow by Keenan Crane, released into the public domain (CC0).");
   worker.postMessage({ cmd: "example", which });

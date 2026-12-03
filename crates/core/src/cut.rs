@@ -265,6 +265,40 @@ impl Split {
     }
 }
 
+impl Split {
+    /// Leaf nodes at or below `node`.
+    pub fn leaves(&self, node: usize) -> Vec<usize> {
+        match self.nodes[node].cut {
+            None => vec![node],
+            Some(c) => {
+                let mut v = self.leaves(self.cuts[c].below);
+                v.extend(self.leaves(self.cuts[c].above));
+                v
+            }
+        }
+    }
+    /// `m` trimmed to the cell of `leaf` inside node `from` (the half-spaces of
+    /// the cuts between them, moved `inset` mm inward), so geometry added near
+    /// one cut stays in one part. A small inset keeps it off the other cut faces
+    /// (coplanar faces would pinch in the STL, Tested).
+    pub fn clip_to_leaf(&self, m: &Manifold, from: usize, leaf: usize, inset: f64) -> Manifold {
+        let mut r = m.clone();
+        let mut id = leaf;
+        while id != from {
+            let Some(p) = self.nodes[id].parent else { break };
+            let c = &self.cuts[self.nodes[p].cut.unwrap()];
+            let n = c.plane.n;
+            r = if id == c.below {
+                r.trim_by_plane(Vec3::new(-n[0], -n[1], -n[2]), -c.plane.d + inset)
+            } else {
+                r.trim_by_plane(Vec3::new(n[0], n[1], n[2]), c.plane.d + inset)
+            };
+            id = p;
+        }
+        r
+    }
+}
+
 pub fn bbox(m: &Manifold) -> ([f64; 3], [f64; 3]) {
     let b = m.bounding_box();
     ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])

@@ -123,9 +123,48 @@ impl Mesh {
         let remap: Vec<u32> = self.v.iter().map(|&p| w.vertex(p)).collect();
         let n0 = self.t.len();
         let t: Vec<[u32; 3]> = self.t.iter().map(|f| f.map(|i| remap[i as usize])).filter(|f| f[0] != f[1] && f[1] != f[2] && f[2] != f[0]).collect();
+        // faces that became the same triangle: a back-to-back pair is a zero-thickness
+        // sheet (drop both); an identical copy is dropped once
+        let canon = |f: &[u32; 3]| {
+            let k = (0..3).min_by_key(|&i| f[i]).unwrap();
+            let r = [f[k], f[(k + 1) % 3], f[(k + 2) % 3]];
+            let mut srt = r;
+            srt.sort_unstable();
+            (srt, r[1] < r[2]) // (vertex set, orientation)
+        };
+        let mut seen: HashMap<([u32; 3], bool), usize> = HashMap::new();
+        for f in &t {
+            *seen.entry(canon(f)).or_default() += 1;
+        }
+        let mut emitted: HashMap<([u32; 3], bool), usize> = HashMap::new();
+        let t: Vec<[u32; 3]> = t
+            .into_iter()
+            .filter(|f| {
+                let (set, o) = canon(f);
+                let same = seen[&(set, o)];
+                let opp = seen.get(&(set, !o)).copied().unwrap_or(0);
+                // keep (same - opp) copies, at most one
+                let keep = same.saturating_sub(opp).min(1);
+                let e = emitted.entry((set, o)).or_default();
+                *e += 1;
+                *e <= keep
+            })
+            .collect();
         self.v = w.finish().v;
         self.t = t;
         n0 - self.t.len()
+    }
+
+    /// Edges used by more than two faces (after merging vertices by position).
+    pub fn pinched_edges(&self) -> usize {
+        let mut c: HashMap<(u32, u32), u32> = HashMap::with_capacity(self.t.len() * 3 / 2);
+        for f in &self.t {
+            for k in 0..3 {
+                let (a, b) = (f[k], f[(k + 1) % 3]);
+                *c.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
+            }
+        }
+        c.values().filter(|&&n| n > 2).count()
     }
 
     /// Signed volume (positive for a closed outward-facing surface).
@@ -170,6 +209,17 @@ pub fn tri_area(m: &Mesh, t: &[u32; 3]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weld_drops_sheets_and_copies() {
+        let mut m = super::Mesh {
+            v: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            t: vec![[0, 1, 2], [0, 2, 1], [1, 2, 3], [2, 3, 1], [3, 1, 2]],
+        };
+        m.weld_clean();
+        // the [0,1,2] / [0,2,1] sheet goes; [1,2,3] and its rotations are one face
+        assert_eq!(m.t.len(), 1, "{:?}", m.t);
+    }
+
     #[test]
     fn up_axes() {
         for (up, want) in [("y", [0.0, 0.0, 1.0]), ("x", [0.0, 0.0, 1.0]), ("-y", [0.0, 0.0, 1.0]), ("-x", [0.0, 0.0, 1.0]), ("-z", [0.0, 0.0, 1.0])] {
