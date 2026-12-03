@@ -74,6 +74,7 @@ function setBusy(b, text) {
   if (text) $("busytext").textContent = text;
   $("split").disabled = b || !loaded;
   $("download").disabled = b || !result;
+  if (b) { $("resplit").disabled = true; $("resetcuts").disabled = true; }
   $("open").disabled = b;
   $("example").disabled = b;
 }
@@ -315,10 +316,14 @@ function showParts(parts, report) {
   const r = size.length() * 0.35;
   for (const cut of report.cuts) {
     const n = new THREE.Vector3(...cut.plane.n);
-    const p = mc.clone().addScaledVector(n, cut.plane.d - n.dot(mc));
+    // pivot: the cut's connectors' centre, else the model centre projected on the plane
+    const cons = report.connectors.filter((c) => c.cut === cut.index);
+    const piv = cons.length ? cons.reduce((a, c) => a.add(new THREE.Vector3(...c.at)), new THREE.Vector3()).multiplyScalar(1 / cons.length) : mc.clone();
+    const p = piv.clone().addScaledVector(n, cut.plane.d - n.dot(piv));
     const pl = new THREE.Mesh(new THREE.PlaneGeometry(r * 2, r * 2), new THREE.MeshBasicMaterial({ color: 0x2f6fde, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false }));
     pl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
     pl.position.copy(p);
+    pl.userData = { n0: n.clone(), p0: p.clone() };
     groups.planes.add(pl);
   }
   applyExplode();
@@ -345,7 +350,7 @@ function applyExplode() {
 }
 function applyToggles() {
   groups.pins.visible = $("showpins").checked;
-  groups.planes.visible = $("showplanes").checked && +$("explode").value === 0;
+  groups.planes.visible = ($("showplanes").checked || editing >= 0) && +$("explode").value === 0;
 }
 $("explode").addEventListener("input", () => { applyExplode(); applyToggles(); });
 $("showpins").addEventListener("change", applyToggles);
@@ -373,6 +378,97 @@ renderer?.domElement.addEventListener("pointerup", (e) => {
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const hit = ray.intersectObjects(groups.parts.children)[0];
   if (hit) select(hit.object.userData.index);
+});
+
+// ---------- cut editor ----------
+// edits[k] = {off (mm along the new normal), a, b (tilt degrees about the plane's two in-plane axes)}
+let edits = [];
+let editing = -1;
+function frameOf(n) {
+  const r = Math.abs(n.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+  const u = r.clone().sub(n.clone().multiplyScalar(r.dot(n))).normalize();
+  const v = new THREE.Vector3().crossVectors(n, u);
+  return [u, v];
+}
+function editedPlane(k) {
+  const pl = groups.planes.children[k];
+  const { n0, p0 } = pl.userData;
+  const e = edits[k] || { off: 0, a: 0, b: 0 };
+  const [u, v] = frameOf(n0);
+  const n = n0.clone().addScaledVector(u, Math.tan((e.a * Math.PI) / 180)).addScaledVector(v, Math.tan((e.b * Math.PI) / 180)).normalize();
+  const p = p0.clone().addScaledVector(n, e.off);
+  return { n, p, d: n.dot(p) };
+}
+function updatePlane(k) {
+  const pl = groups.planes.children[k];
+  const { n, p } = editedPlane(k);
+  pl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+  pl.position.copy(p);
+}
+function isEdited(e) {
+  return e && (e.off !== 0 || e.a !== 0 || e.b !== 0);
+}
+function buildCutEditor(rep) {
+  edits = rep.cuts.map(() => ({ off: 0, a: 0, b: 0 }));
+  editing = -1;
+  const box = $("cuts");
+  box.innerHTML = "";
+  rep.cuts.forEach((c, k) => {
+    const div = document.createElement("div");
+    div.className = "cut";
+    const label = c.axis === "tilted" ? "tilted" : `${c.axis} = ${fmt(c.plane.d, 1)} mm`;
+    div.innerHTML = `<div class="head"><span>Cut ${c.index}: ${label}</span><span class="state"></span></div>
+      <label><span>Move</span><input type="range" min="-60" max="60" step="0.5" value="0" data-k="off"><output>0 mm</output></label>
+      <label><span>Tilt A</span><input type="range" min="-30" max="30" step="1" value="0" data-k="a"><output>0°</output></label>
+      <label><span>Tilt B</span><input type="range" min="-30" max="30" step="1" value="0" data-k="b"><output>0°</output></label>`;
+    div.querySelector(".head").addEventListener("click", () => focusCut(k));
+    for (const inp of div.querySelectorAll("input")) {
+      inp.addEventListener("input", () => {
+        const key = inp.dataset.k;
+        edits[k][key] = +inp.value;
+        inp.nextElementSibling.textContent = key === "off" ? `${inp.value} mm` : `${inp.value}°`;
+        div.querySelector(".state").textContent = isEdited(edits[k]) ? "edited" : "";
+        div.querySelector(".state").className = "state" + (isEdited(edits[k]) ? " edited" : "");
+        focusCut(k, true);
+        updatePlane(k);
+        const any = edits.some(isEdited);
+        $("resplit").disabled = busy || !any;
+        $("resetcuts").disabled = busy || !any;
+      });
+    }
+    box.appendChild(div);
+  });
+  $("resplit").disabled = true;
+  $("resetcuts").disabled = true;
+}
+function focusCut(k, keep) {
+  editing = keep || editing !== k ? k : -1;
+  document.querySelectorAll("#cuts .cut").forEach((d, j) => d.classList.toggle("sel", j === editing));
+  groups.planes.children.forEach((pl, j) => { pl.material.opacity = j === editing ? 0.38 : 0.12; });
+  if (editing >= 0 && +$("explode").value !== 0) {
+    $("explode").value = 0;
+    applyExplode();
+  }
+  applyToggles();
+}
+$("resetcuts").addEventListener("click", () => {
+  if (result) buildCutEditor(result.report);
+  groups.planes.children.forEach((_, k) => updatePlane(k));
+  focusCut(-1);
+});
+$("resplit").addEventListener("click", () => {
+  if (!result || busy) return;
+  const s = settingsJson();
+  s.plan = result.report.cuts.map((c, k) => {
+    if (!isEdited(edits[k])) return { parent: c.parent, normal: c.plane.n, d: c.plane.d };
+    const { n, d } = editedPlane(k);
+    return { parent: c.parent, normal: [n.x, n.y, n.z], d };
+  });
+  $("log").textContent = "";
+  select(-1);
+  setBusy(true, "Re-splitting with your cuts…");
+  status("Re-splitting " + loaded.name + " with your cuts…");
+  worker.postMessage({ cmd: "split", settings: s });
 });
 
 // ---------- results ----------
@@ -448,6 +544,7 @@ function onDone(m) {
   setBusy(false);
   showParts(m.parts, m.report);
   showReport(m.report, m.seconds);
+  buildCutEditor(m.report);
   frame();
   status(`${loaded.name}: ${m.report.parts.length} parts. Download the ZIP for STL, 3MF and the assembly guide.`);
 }
@@ -512,4 +609,4 @@ addEventListener("keydown", (e) => {
 });
 
 // for automated checks (scene contents without WebGL)
-window.kakudai = { scene, groups, camera };
+window.kakudai = { scene, groups, camera, editedPlane, edits: () => edits };

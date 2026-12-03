@@ -37,11 +37,23 @@ pub struct Settings {
     pub max_parts: usize,
     pub connectors: ConnSettings,
     pub search: SearchSettings,
+    /// Fixed cuts (e.g. edited by the user), applied in order instead of the
+    /// search; parts that still miss the bed then get axis cuts.
+    pub plan: Option<Vec<PlanCut>>,
+}
+
+/// One planned cut: split node `parent` by the plane normal . p = d.
+/// Node ids: the root is 0; cut k (0-based) makes nodes 2k+1 (below) and 2k+2 (above).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlanCut {
+    pub parent: usize,
+    pub normal: [f64; 3],
+    pub d: f64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default() }
+        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default(), search: SearchSettings::default(), plan: None }
     }
 }
 
@@ -262,7 +274,10 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         return Err("the bed is too small for the plugs".into());
     }
     let mut search_rep = None;
-    let plan = if s.search.mode == Mode::Beam {
+    let plan = if let Some(p) = &s.plan {
+        log(format!("using {} planned cuts", p.len()));
+        p.iter().map(|c| (c.parent, cut::Plane::new(c.normal, c.d))).collect()
+    } else if s.search.mode == Mode::Beam {
         let conn_d = cs.diameter_mm.unwrap_or(3.0);
         let (plan, r) = search::search(&solid.man, split_bed, s.max_parts, &s.search, conn_d, cs.wall_mm, log);
         log(format!("search: {} cuts planned, score {:.3}, {} candidates scored, {} fully", plan.len(), r.score, r.candidates_scored, r.candidates_full));
@@ -274,7 +289,12 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     };
     let sp = cut::split_plan(&solid.man, split_bed, s.max_parts, &plan, &mut cut::AxisChooser, log)?;
     if sp.cuts.len() > plan.len() && !plan.is_empty() {
-        warnings.push(format!("{} extra axis cuts were needed after the planned ones (proxy and full mesh differ)", sp.cuts.len() - plan.len()));
+        let n = sp.cuts.len() - plan.len();
+        warnings.push(if s.plan.is_some() {
+            format!("the given cuts left parts too big for the bed; {n} axis cut(s) were added")
+        } else {
+            format!("{n} extra axis cut(s) were needed after the planned ones (proxy and full mesh differ)")
+        });
     }
     warnings.extend(sp.warnings.iter().cloned());
     clk.lap("split", log);
@@ -522,5 +542,20 @@ mod tests {
         assert!(out.files.iter().any(|(n, _)| n == "fit_coupon.stl"));
         let st: Settings = serde_json::from_slice(&out.files.iter().find(|(n, _)| n == "settings.json").unwrap().1).unwrap();
         assert_eq!(st.connectors.kind, Kind::Dowel);
+    }
+
+    #[test]
+    fn fixed_plan_is_used() {
+        use manifold_rust::linalg::Vec3;
+        use manifold_rust::manifold::Manifold;
+        let bar = Manifold::cube(Vec3::new(40.0, 40.0, 500.0), false);
+        let stl = cut::from_manifold(&bar).to_stl("bar");
+        // one cut at z = 300: the lower part (300 mm) still misses a 256 mm bed, so an axis cut follows
+        let s = Settings { bed_mm: Some([256.0; 3]), plan: Some(vec![PlanCut { parent: 0, normal: [0.0, 0.0, 1.0], d: 300.0 }]), ..Default::default() };
+        let out = run("bar.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+        let c = &out.report.cuts;
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!((c[0].plane.d - 300.0).abs() < 1e-9);
+        assert!(out.report.search.is_none());
     }
 }
