@@ -1,0 +1,14 @@
+[package]
+name = "kakudai-bench-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kakudai-bench = { path = "../bench" }
+manifold-rust = "0.19"
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
