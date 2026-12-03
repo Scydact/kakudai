@@ -122,6 +122,12 @@ input[type=checkbox] { padding: 0; }
 .cut label output { width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
 .cut input[type=range] { flex: 1; }
 .btnrow { display: flex; gap: 6px; margin-top: 6px; }
+.menu { position: relative; }
+.menulist { position: absolute; top: calc(100% + 4px); left: 0; z-index: 10; display: flex; flex-direction: column; min-width: 260px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 6px 20px rgba(0,0,0,0.15); }
+.menulist button { border: 0; text-align: left; display: flex; justify-content: space-between; gap: 12px; }
+.menulist button:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.menulist .hint { margin: 0; }
 #viewbar .sep { width: 1px; align-self: stretch; background: var(--line); }
 button.on { background: #d6453d; border-color: #d6453d; color: #fff; }
 #view.painting canvas { cursor: crosshair; }

@@ -36,8 +36,8 @@ self.onmessage = async (ev) => {
     if (p.cmd === "init") {
       post({ ready: true, mode, printers: JSON.parse(k.printers_json()), defaults: JSON.parse(k.default_settings()), defaultPrinter: k.default_printer() });
     } else if (p.cmd === "load" || p.cmd === "example") {
-      const name = p.cmd === "example" ? "example.stl" : p.name;
-      const bytes = p.cmd === "example" ? k.example_stl() : new Uint8Array(p.bytes);
+      const name = p.cmd === "example" ? (p.which === "figure" ? "figure.stl" : "spot.stl") : p.name;
+      const bytes = p.cmd === "example" ? k.example_stl(p.which || "spot") : new Uint8Array(p.bytes);
       const info = JSON.parse(job.load(name, bytes));
       model = { name, bytes };
       const positions = job.model_positions();

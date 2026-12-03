@@ -46,10 +46,14 @@ pub fn default_printer() -> String {
     pipeline::DEFAULT_PRINTER.to_string()
 }
 
-/// Built-in example model (binary STL).
+/// Built-in example models (binary STL): "spot" (Keenan Crane's Spot, public
+/// domain) or "figure" (generated).
 #[wasm_bindgen]
-pub fn example_stl() -> Vec<u8> {
-    kakudai_core::example::example_stl()
+pub fn example_stl(which: &str) -> Vec<u8> {
+    match which {
+        "figure" => kakudai_core::example::example_stl(),
+        _ => kakudai_core::example::spot_stl(),
+    }
 }
 
 #[wasm_bindgen]

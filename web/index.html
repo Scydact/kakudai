@@ -21,7 +21,13 @@
   <div class="brand">kakudai <span class="sub">split models for printing</span></div>
   <div class="actions">
     <button id="open">Open model…</button>
-    <button id="example" class="ghost">Example</button>
+    <div class="menu">
+      <button id="example" class="ghost">Example ▾</button>
+      <div id="examplemenu" class="menulist" hidden>
+        <button data-ex="spot">Spot the cow <span class="hint">by Keenan Crane, public domain</span></button>
+        <button data-ex="figure">Seated figure <span class="hint">generated</span></button>
+      </div>
+    </div>
     <input type="file" id="file" accept=".stl,.obj,.ply,.3mf" hidden>
     <span id="status" class="status">Drop an STL, OBJ, PLY or 3MF anywhere</span>
   </div>

@@ -15,6 +15,7 @@ split options:
   -o, --out DIR        output folder (default: MODEL name + _parts)
   --size MM            target longest side in mm
   --units U            input unit: mm, cm, m, in, ft (default: file unit or mm)
+  --up AXIS            which file axis points up: z (default), y, x, -z, -y, -x
   --scale F            scale factor after the unit conversion
   --printer NAME       printer preset (default: Bambu Lab P1S)
   --bed WxDxH          generic print volume in mm instead of a printer
@@ -71,6 +72,7 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--size" => s.size_mm = Some(num(args.next(), "--size")?),
             "--scale" => s.scale = Some(num(args.next(), "--scale")?),
             "--units" => s.units = args.next(),
+            "--up" => s.up = args.next().ok_or("--up needs an axis")?,
             "--printer" => s.printer = args.next(),
             "--margin" => s.margin_mm = num(args.next(), "--margin")?,
             "--bed" => {

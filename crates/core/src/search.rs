@@ -51,6 +51,10 @@ pub struct SearchSettings {
     pub fragility: bool,
     /// Chopper's connector threshold T_c
     pub t_c: f64,
+    /// penalty per part smaller than `small_frac` of the model volume
+    /// (not in Chopper; stops thin wafers between close cuts, Inferred)
+    pub w_small: f64,
+    pub small_frac: f64,
 }
 
 impl Default for SearchSettings {
@@ -69,6 +73,8 @@ impl Default for SearchSettings {
             w_symmetry: 0.25,
             fragility: true,
             t_c: 10.0,
+            w_small: 0.3,
+            small_frac: 0.03,
         }
     }
 }
@@ -184,6 +190,8 @@ struct Ctx<'a> {
     print_diag: f64,
     diag: f64,
     theta0: f64,
+    /// volume of the whole (proxy) model
+    v_total: f64,
     bvh: Bvh,
     /// visibility (fraction of unoccluded rays) at root proxy vertices
     vis: PointGrid,
@@ -251,6 +259,8 @@ struct Cand {
     theta_a: f64,
     util_b: f64,
     util_a: f64,
+    /// halves smaller than small_frac of the model (0, 1 or 2)
+    small: f64,
     seam: f64,
     /// estimated seam of the cuts the halves will still need (Chopper)
     fut: f64,
@@ -464,6 +474,7 @@ fn sweep(ctx: &Ctx, part: &Manifold, mesh: &Mesh, vis: &[f64], scored: &mut usiz
                 theta_b: tb,
                 theta_a: ta,
                 util_b: util(vb, tb),
+                small: [vb, va].iter().filter(|&&v| v < s.small_frac * ctx.v_total).count() as f64,
                 util_a: util(va, ta),
                 seam: seam_at.get(&fi).copied().unwrap_or(0.0) / ctx.diag,
                 fut: fut6(&b) + fut6(&a),
@@ -568,7 +579,8 @@ impl Tree {
         let part: f64 = self.parts.iter().map(|p| p.theta).sum::<f64>() / ctx.theta0;
         let util = self.parts.iter().map(|p| 1.0 - p.vol / (p.theta * ctx.v_print)).fold(0.0, f64::max);
         let fut: f64 = self.parts.iter().map(|p| p.fut).sum();
-        self.score = s.w_part * part + s.w_util * util + s.w_connector * self.conn + s.w_seam * (self.seam + fut) + s.w_symmetry * self.sym;
+        let small = self.parts.iter().filter(|p| p.vol < s.small_frac * ctx.v_total).count() as f64;
+        self.score = s.w_part * part + s.w_util * util + s.w_connector * self.conn + s.w_seam * (self.seam + fut) + s.w_symmetry * self.sym + s.w_small * small;
     }
 }
 
@@ -733,6 +745,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
         print_diag: norm(bed),
         diag,
         theta0: 1.0,
+        v_total: 1.0,
         bvh,
         vis,
         vis_val,
@@ -744,6 +757,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
         wall,
     };
     ctx.theta0 = ctx.theta(&px);
+    ctx.v_total = px.volume();
     ctx.mean_vis = if ctx.vis_val.is_empty() { 1.0 } else { ctx.vis_val.iter().sum::<f64>() / ctx.vis_val.len() as f64 };
     log(format!("search: proxy {} triangles, theta0 {}, symmetry {}", rep.proxy_triangles, ctx.theta0, if sym.is_some() { "found" } else { "none" }));
     let root = PartSt { id: 0, theta: ctx.theta0, vol: px.volume(), fits: crate::cut::fits_part(&px, bed), fut: ctx.part_future(&px), man: px, key: String::new() };
@@ -775,7 +789,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 }
                 let t_full = tick();
                 // cheap score in the context of this part alone
-                let cheap = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym;
+                let cheap = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small;
                 c.sort_by(|a, b| cheap(a).partial_cmp(&cheap(b)).unwrap());
                 // full terms for the best few, spread out
                 let mut full = vec![];
@@ -806,7 +820,7 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 full
             });
             let mut cands = cands.clone();
-            let approx = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_connector * c.conn.unwrap_or(0.0);
+            let approx = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small + s.w_connector * c.conn.unwrap_or(0.0);
             cands.sort_by(|a, b| approx(a).partial_cmp(&approx(b)).unwrap());
             // diverse set to expand (Chopper's pruning, applied before the splits)
             let mut pick: Vec<Cand> = vec![];
@@ -939,6 +953,7 @@ mod tests {
             print_diag: 104.0,
             diag: 120.0,
             theta0: 2.0,
+            v_total: 200000.0,
             bvh,
             vis: PointGrid::new(vec![[0.0; 3]], 1.0),
             vis_val: vec![1.0],

@@ -56,6 +56,7 @@ function onReady(m) {
   log(`WASM: ${m.mode}`);
   const q = new URLSearchParams(location.search).get("model");
   if (q) loadUrl(q);
+  else loadExample("spot"); // something to look at on the first visit
 }
 
 // ---------- UI helpers ----------
@@ -658,15 +659,30 @@ function onZip(zip) {
 
 $("open").addEventListener("click", () => $("file").click());
 $("file").addEventListener("change", (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); e.target.value = ""; });
-$("example").addEventListener("click", () => {
+$("example").addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("examplemenu").hidden = !$("examplemenu").hidden;
+});
+addEventListener("click", () => { $("examplemenu").hidden = true; });
+for (const b of document.querySelectorAll("#examplemenu button")) {
+  b.addEventListener("click", () => {
+    $("examplemenu").hidden = true;
+    loadExample(b.dataset.ex);
+  });
+}
+function loadExample(which) {
   if (busy) return;
   result = null;
   $("log").textContent = "";
   setBusy(true, "Making the example");
-  if (!$("size").value) $("size").value = 520;
+  // examples come Z-up; Spot is about 1.7 units long, give it a size that needs a few parts
+  $("up").value = "z";
+  $("size").value = which === "figure" ? 520 : 450;
   saveSettings();
-  worker.postMessage({ cmd: "example" });
-});
+  if (which === "spot") log("Spot the cow by Keenan Crane, released into the public domain (CC0).");
+  worker.postMessage({ cmd: "example", which });
+}
+window.kakudaiExample = loadExample;
 $("split").addEventListener("click", () => {
   if (!loaded || busy) return;
   if (!currentBed()) return status("Printer not found: pick one from the list or set a custom print volume.", true);

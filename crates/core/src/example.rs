@@ -1,5 +1,7 @@
-//! Built-in example model: a seated figure made of spheres and cylinders,
-//! about 520 mm tall, so the app can be tried without a file.
+//! Built-in example models, so the app can be tried without a file:
+//! - Spot the cow by Keenan Crane, released into the public domain (CC0);
+//!   `assets/spot/README.txt`. Smoothed and refined here for more detail.
+//! - a seated figure made of spheres, generated here.
 
 use manifold_rust::linalg::Vec3;
 use manifold_rust::manifold::Manifold;
@@ -25,13 +27,46 @@ pub fn example() -> Manifold {
     m.translate(Vec3::new(-lo[0], -lo[1], -lo[2]))
 }
 
-/// The example as binary STL.
+/// The generated figure as binary STL.
 pub fn example_stl() -> Vec<u8> {
     crate::cut::from_manifold(&example()).to_stl("kakudai example")
 }
 
+const SPOT_OBJ: &[u8] = include_bytes!("../assets/spot/spot_triangulated.obj");
+
+/// Spot the cow (Keenan Crane, public domain), Z up, smoothed (Manifold
+/// smooth_out, sharp edges above 60 degrees kept) and refined `n` times per
+/// edge (n = 3: 5,856 to 52,704 triangles). Units: the file's (about 1.7 long).
+pub fn spot(n: i32) -> Manifold {
+    let mut m = crate::load::load_obj(SPOT_OBJ).expect("spot.obj");
+    m.set_up("y").expect("up");
+    let man = Manifold::from_mesh_gl(&crate::cut::to_meshgl(&m));
+    let man = if n > 1 { man.smooth_out(60.0, 0.0).refine(n) } else { man };
+    let (lo, _) = crate::cut::bbox(&man);
+    man.translate(Vec3::new(-lo[0], -lo[1], -lo[2]))
+}
+
+/// Spot as binary STL.
+pub fn spot_stl() -> Vec<u8> {
+    crate::cut::from_manifold(&spot(3)).to_stl("Spot by Keenan Crane (public domain), via kakudai")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spot_is_closed_and_upright() {
+        let t = std::time::Instant::now();
+        let m = super::spot(3);
+        let dt = t.elapsed();
+        assert_eq!(m.status(), manifold_rust::types::Error::NoError);
+        assert_eq!(m.decompose().len(), 1);
+        let s = crate::cut::size_of(&m);
+        // a cow: longer (y) than tall (z) than wide (x)
+        assert!(s[1] > s[2] && s[2] > s[0], "{s:?}");
+        assert!(m.num_tri() > 40_000, "{}", m.num_tri());
+        println!("spot: {} tris, {s:?}, {dt:?}", m.num_tri());
+    }
+
     #[test]
     fn example_is_one_solid() {
         let m = super::example();

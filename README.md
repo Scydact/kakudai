@@ -26,6 +26,9 @@ Connectors: dowel pins by default (`--connector plug|none`, `--pin MM`).
 Inputs: STL, OBJ, PLY, 3MF. Outputs: `parts/*.stl`, `plates/*.3mf`, `project.3mf` (Bambu Studio /
 OrcaSlicer, with a printer), `assembly.txt`, `report.json`, `settings.json`.
 
+Example model: **Spot** by Keenan Crane, released into the public domain
+(`crates/core/assets/spot/README.txt`), smoothed and refined by kakudai.
+
 Some modules are copied from [revit2print](https://github.com/Scydact/revit2print) (same author and
 license): STL reader, printer list, 3MF writer, ZIP writer, plate packing, BVH.
 `crates/orient` (no dependencies) is meant for reuse by revit2print.
