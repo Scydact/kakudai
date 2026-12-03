@@ -98,6 +98,19 @@ impl Mesh {
         }
     }
 
+    /// Weld vertices with equal f32 positions and drop triangles that
+    /// collapsed (vertices closer than f32 can tell apart, e.g. Manifold
+    /// output rounded from f64). Returns triangles dropped.
+    pub fn weld_clean(&mut self) -> usize {
+        let mut w = Welder::default();
+        let remap: Vec<u32> = self.v.iter().map(|&p| w.vertex(p)).collect();
+        let n0 = self.t.len();
+        let t: Vec<[u32; 3]> = self.t.iter().map(|f| f.map(|i| remap[i as usize])).filter(|f| f[0] != f[1] && f[1] != f[2] && f[2] != f[0]).collect();
+        self.v = w.finish().v;
+        self.t = t;
+        n0 - self.t.len()
+    }
+
     /// Signed volume (positive for a closed outward-facing surface).
     pub fn volume(&self) -> f64 {
         self.t.iter().map(|t| {

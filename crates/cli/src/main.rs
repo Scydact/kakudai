@@ -1,5 +1,6 @@
 //! kakudai command line.
 
+use kakudai_core::connect::Kind;
 use kakudai_core::pipeline::{self, Settings};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,6 +20,11 @@ split options:
   --bed WxDxH          generic print volume in mm instead of a printer
   --margin MM          free border around parts on the bed (default 2)
   --settings FILE      read settings JSON (as written by a previous run)
+  --connector K        dowel (separate pins, default), plug (printed pegs) or none
+  --pin MM             fixed pin diameter (default: 5, 4, 3 or 1.75 per face)
+  --clearance MM       radial hole clearance (default 0.2)
+  --no-engrave         do not engrave part names on cut faces
+  --no-coupon          do not write the fit-test coupon
 ";
 
 fn main() {
@@ -78,6 +84,18 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 let t = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
                 s = serde_json::from_str(&t).map_err(|e| format!("{f}: {e}"))?;
             }
+            "--connector" => {
+                s.connectors.kind = match args.next().as_deref() {
+                    Some("dowel") => Kind::Dowel,
+                    Some("plug") => Kind::Plug,
+                    Some("none") => Kind::None,
+                    _ => return Err("--connector needs dowel, plug or none".into()),
+                }
+            }
+            "--pin" => s.connectors.diameter_mm = Some(num(args.next(), "--pin")?),
+            "--clearance" => s.connectors.clearance_mm = num(args.next(), "--clearance")?,
+            "--no-engrave" => s.connectors.engrave = false,
+            "--no-coupon" => s.connectors.coupon = false,
             x if x.starts_with('-') => return Err(format!("unknown option {x}")),
             x => input = Some(PathBuf::from(x)),
         }

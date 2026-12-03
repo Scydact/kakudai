@@ -2,6 +2,7 @@
 //! pack plates, write files. Same code for CLI, desktop and WASM; the caller
 //! supplies the clock (ms) and the log sink, and writes the returned files.
 
+use crate::connect::{self, ConnSettings, Connector, Kind};
 use crate::cut::{self, Cut, KernelReport};
 use crate::load::{self, Format};
 use crate::mesh::Mesh;
@@ -33,11 +34,12 @@ pub struct Settings {
     /// Free border kept around every part on the bed, mm.
     pub margin_mm: f64,
     pub max_parts: usize,
+    pub connectors: ConnSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200 }
+        Settings { units: None, size_mm: None, scale: None, printer: None, bed_mm: None, margin_mm: 2.0, max_parts: 200, connectors: ConnSettings::default() }
     }
 }
 
@@ -101,6 +103,7 @@ pub struct Report {
     pub kernel: KernelReport,
     pub bed: BedInfo,
     pub cuts: Vec<Cut>,
+    pub connectors: Vec<Connector>,
     pub parts: Vec<PartInfo>,
     pub plates: usize,
     pub assembly: Vec<String>,
@@ -152,6 +155,7 @@ fn orient(m: &Mesh, o: &str) -> Mesh {
     };
     let mut r = Mesh { v: m.v.iter().map(|&p| f(p)).collect(), t: m.t.clone() };
     r.to_origin();
+    r.weld_clean();
     r
 }
 
@@ -165,6 +169,15 @@ fn choose_orientation(size: [f64; 3], bed: [f64; 3]) -> &'static str {
         }
     }
     "none"
+}
+
+fn cut_text(c: &Cut) -> String {
+    if c.axis == "tilted" {
+        let n = c.plane.n;
+        format!("tilted, normal {:.2} {:.2} {:.2}", n[0], n[1], n[2])
+    } else {
+        format!("{} = {:.1} mm", c.axis, c.plane.d)
+    }
 }
 
 pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &mut dyn FnMut(String)) -> Result<Output, String> {
@@ -230,18 +243,61 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
     drop(mesh);
 
     // split
-    let sp = cut::split_axis(&solid.man, solid.engine, fit_bed, s.max_parts, log)?;
+    // plugs stick out of the cut face: keep room for them on the bed
+    let cs = &s.connectors;
+    let peg = if cs.kind == Kind::Plug {
+        let d = cs.diameter_mm.unwrap_or_else(|| cs.presets_mm.iter().cloned().fold(0.0, f64::max));
+        cs.depth_ratio * d
+    } else {
+        0.0
+    };
+    let split_bed = fit_bed.map(|x| x - peg);
+    if split_bed.iter().any(|&x| x <= 0.0) {
+        return Err("the bed is too small for the plugs".into());
+    }
+    let sp = cut::split(&solid.man, split_bed, s.max_parts, &mut cut::AxisChooser, log)?;
     warnings.extend(sp.warnings.iter().cloned());
     clk.lap("split", log);
 
     // name parts by position: bottom to top, then front to back, then left to right
-    let mut parts: Vec<(usize, Mesh, usize)> = sp.parts.iter().map(|(id, m)| (*id, cut::from_manifold(m), m.decompose().len())).collect();
-    let key = |m: &Mesh| {
-        let (lo, _) = m.bounds();
+    let mut order: Vec<usize> = (0..sp.parts.len()).collect();
+    let key = |i: usize| {
+        let (lo, _) = cut::bbox(&sp.parts[i].1);
         (lo[2].round() as i64, lo[1].round() as i64, lo[0].round() as i64)
     };
-    parts.sort_by_key(|(_, m, _)| key(m));
-    let names: Vec<String> = (1..=parts.len()).map(|i| format!("P{i:02}")).collect();
+    order.sort_by_key(|&i| key(i));
+    let names: Vec<String> = (1..=order.len()).map(|i| format!("P{i:02}")).collect();
+    let leaf_name: HashMap<usize, String> = order.iter().zip(&names).map(|(&i, n)| (sp.parts[i].0, n.clone())).collect();
+
+    // connectors and engraved names
+    let pl = connect::place(&sp, cs);
+    warnings.extend(pl.warnings.iter().cloned());
+    let ops = connect::geometry(&sp, &pl, cs);
+    let (eng, eng_warn) = connect::engravings(&sp, &pl, cs, &leaf_name);
+    warnings.extend(eng_warn);
+    log(format!("connectors: {} ({:?})", pl.connectors.len(), cs.kind));
+    let mut parts: Vec<(usize, Mesh, usize)> = vec![];
+    for &i in &order {
+        let (id, m) = &sp.parts[i];
+        let mut m = m.clone();
+        if let Some(o) = ops.get(id) {
+            m = connect::apply(&m, &o.add, &[]);
+            let with_add = m.volume();
+            m = connect::apply(&m, &[], &o.sub);
+            let removed = with_add - m.volume();
+            if o.expect_removed > 0.0 && removed < 0.97 * o.expect_removed {
+                warnings.push(format!(
+                    "{}: a connector hole breaks through the surface ({:.0} of {:.0} mm³ removed); check the part",
+                    leaf_name[id], removed, o.expect_removed
+                ));
+            }
+        }
+        if let Some(e) = eng.get(id) {
+            m = m.difference(e);
+        }
+        parts.push((*id, cut::from_manifold(&m), m.decompose().len()));
+    }
+    clk.lap("connectors", log);
     let mut node_name: HashMap<usize, Vec<String>> = HashMap::new();
     for ((id, _, _), n) in parts.iter().zip(&names) {
         node_name.insert(*id, vec![n.clone()]);
@@ -261,8 +317,25 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         .iter()
         .rev()
         .enumerate()
-        .map(|(i, c)| format!("{}. glue {} (below) to {} (above) at the {} = {:.1} mm cut", i + 1, label(c.below), label(c.above), c.axis, c.at_mm))
+        .map(|(i, c)| format!("{}. glue {} (below) to {} (above) at cut {} ({})", i + 1, label(c.below), label(c.above), c.index, cut_text(c)))
         .collect();
+
+    let mut per_cut: HashMap<usize, Vec<&Connector>> = HashMap::new();
+    for c in &pl.connectors {
+        per_cut.entry(c.cut).or_default().push(c);
+    }
+    let pin_text = |cut: usize| match per_cut.get(&cut) {
+        None => ", no connector: glue only".to_string(),
+        Some(v) => {
+            let mut sizes: Vec<String> = v.iter().map(|c| crate::g(c.diameter_mm)).collect();
+            sizes.dedup();
+            match v[0].kind {
+                Kind::Dowel => format!(", {} pin(s) Ø{} mm x {} mm", v.len(), sizes.join("/"), crate::g(v[0].length_mm)),
+                _ => format!(", {} plug(s) Ø{} mm", v.len(), sizes.join("/")),
+            }
+        }
+    };
+    let assembly: Vec<String> = assembly.into_iter().zip(sp.cuts.iter().rev()).map(|(a, c)| a + &pin_text(c.index)).collect();
 
     // orient and pack
     let printed: Vec<(Mesh, &'static str)> = parts
@@ -319,6 +392,14 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
             files.push((fname, threemf::project_3mf(&on, last - first + 1, first, pr, stem)));
         }
     }
+    if let Some(p) = connect::pins(&pl) {
+        files.push(("pins.stl".into(), cut::from_manifold(&p).to_stl("kakudai pins")));
+    }
+    if cs.coupon {
+        if let Some(c) = connect::coupon(&pl, cs) {
+            files.push(("fit_coupon.stl".into(), cut::from_manifold(&c).to_stl("kakudai fit coupon")));
+        }
+    }
     let mut asm = String::new();
     let _ = writeln!(asm, "kakudai assembly: {stem}, {} parts, {} cuts\n", parts.len(), sp.cuts.len());
     for (i, p) in infos.iter().enumerate() {
@@ -339,7 +420,8 @@ pub fn run(name: &str, bytes: &[u8], s: &Settings, now: &dyn Fn() -> f64, log: &
         repair: rep,
         kernel: solid.report,
         bed: BedInfo { printer: printer.map(|p| p.name.clone()), usable_mm: usable, margin_mm: margin },
-        cuts: sp.cuts,
+        cuts: sp.cuts.clone(),
+        connectors: pl.connectors.clone(),
         parts: infos,
         plates: plates.len(),
         assembly,
@@ -371,7 +453,29 @@ mod tests {
         for (n, b) in out.files.iter().filter(|(n, _)| n.ends_with(".stl")) {
             let mut m = load::load_stl(b);
             let rr = repair::repair(&mut m);
-            assert!(rr.closed() && rr.holes.is_empty(), "{n}");
+            assert!(rr.closed() && rr.holes.is_empty(), "{n} {rr:?}");
         }
+    }
+
+    #[test]
+    fn pen_small_pins() {
+        use manifold_rust::linalg::Vec3;
+        use manifold_rust::manifold::Manifold;
+        // 7 mm pen, 500 mm long, with a cone tip
+        let body = Manifold::cylinder(470.0, 3.5, 3.5, 48);
+        let tip = Manifold::cylinder(30.0, 3.5, 0.5, 48).translate(Vec3::new(0.0, 0.0, 470.0));
+        let pen = body.union(&tip);
+        let stl = cut::from_manifold(&pen).to_stl("pen");
+        let s = Settings { bed_mm: Some([200.0, 200.0, 200.0]), ..Default::default() };
+        let out = run("pen.stl", &stl, &s, &|| 0.0, &mut |_| {}).unwrap();
+        let r = &out.report;
+        assert_eq!(r.parts.len(), 3);
+        // 7 mm section: 4 mm pins (5 mm leaves no 1.2 mm wall), one per cut
+        assert!(r.connectors.iter().all(|c| c.diameter_mm == 4.0), "{:?}", r.connectors);
+        assert_eq!(r.connectors.len(), 2);
+        assert!(out.files.iter().any(|(n, _)| n == "pins.stl"));
+        assert!(out.files.iter().any(|(n, _)| n == "fit_coupon.stl"));
+        let st: Settings = serde_json::from_slice(&out.files.iter().find(|(n, _)| n == "settings.json").unwrap().1).unwrap();
+        assert_eq!(st.connectors.kind, Kind::Dowel);
     }
 }

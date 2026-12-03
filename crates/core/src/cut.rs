@@ -1,12 +1,14 @@
-//! Manifold import (engine chosen once) and the axis-only automatic split:
-//! a BSP of axis-aligned cuts, always cutting the part that misses the bed
-//! the most, until every part fits the print volume in some axis-aligned
-//! orientation. The assembly order is the reverse of the cut order.
+//! Manifold import (engine chosen once), planes and section frames, and the
+//! BSP split: a part that misses the print volume is cut by a plane chosen by
+//! a `Chooser` (axis-only for the fast result, beam search in `search.rs`),
+//! until every part fits. The assembly order is the reverse of the cut order.
+//! Cross-sections near each cut are kept for connector placement.
 
-use crate::mesh::Mesh;
-use manifold_rust::linalg::Vec3;
+use crate::mesh::{cross, dot, norm, Mesh};
+use manifold_rust::cross_section::CrossSection;
+use manifold_rust::linalg::{Mat3x4, Vec3};
 use manifold_rust::manifold::Manifold;
-use manifold_rust::types::{BooleanEngine, Error, MeshGL};
+use manifold_rust::types::{BooleanConfig, BooleanEngine, Error, MeshGL};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,18 +37,19 @@ pub fn to_meshgl(m: &Mesh) -> MeshGL {
 pub fn from_manifold(man: &Manifold) -> Mesh {
     let g = man.get_mesh_gl(0);
     let np = g.num_prop as usize;
-    Mesh {
+    let mut m = Mesh {
         v: g.vert_properties.chunks_exact(np).map(|c| [c[0], c[1], c[2]]).collect(),
         t: g.tri_verts.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
-    }
+    };
+    m.weld_clean();
+    m
 }
 
 /// Import into Manifold. Strict import first; a mesh that is not a clean
-/// 2-manifold goes through the robust import. The self-intersection scan runs
-/// once here and picks the engine for every later boolean: Exact for a clean
-/// mesh (fast), Robust otherwise (about 10x slower, still correct).
-/// `self_intersecting`: result of the repair scan (`repair::self_intersections`),
-/// which replaces Manifold's own scan (3x faster on 1 M triangles, Tested).
+/// 2-manifold goes through the robust import. `self_intersecting` (from the
+/// repair scan, `repair::self_intersections`, 3x faster than Manifold's own on
+/// 1 M triangles, Tested) picks the engine for every later boolean, set as the
+/// process default: Exact for a clean mesh, Robust otherwise (about 10x slower).
 pub fn import(m: &Mesh, self_intersecting: bool) -> Result<Solid, String> {
     let gl = to_meshgl(m);
     let mut man = Manifold::from_mesh_gl(&gl);
@@ -62,8 +65,108 @@ pub fn import(m: &Mesh, self_intersecting: bool) -> Result<Solid, String> {
     }
     let si = self_intersecting;
     let engine = if robust || si { BooleanEngine::Robust } else { BooleanEngine::Exact };
+    BooleanConfig::set_default_engine(engine);
     let volume_mm3 = man.volume();
     Ok(Solid { man, engine, report: KernelReport { import, self_intersections: si, engine: format!("{engine:?}"), volume_mm3 } })
+}
+
+/// Plane n . p = d, n unit length. "Above" is the +n side.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Plane {
+    pub n: [f64; 3],
+    pub d: f64,
+}
+
+impl Plane {
+    pub fn new(n: [f64; 3], d: f64) -> Plane {
+        let l = norm(n);
+        Plane { n: n.map(|x| x / l), d: d / l }
+    }
+    pub fn axis(axis: usize, at: f64) -> Plane {
+        let mut n = [0.0; 3];
+        n[axis] = 1.0;
+        Plane { n, d: at }
+    }
+    #[inline]
+    pub fn dist(&self, p: [f64; 3]) -> f64 {
+        dot(self.n, p) - self.d
+    }
+    /// "X", "Y", "Z" for axis planes, else "tilted".
+    pub fn label(&self) -> String {
+        for k in 0..3 {
+            if (self.n[k].abs() - 1.0).abs() < 1e-12 {
+                return ["X", "Y", "Z"][k].to_string();
+            }
+        }
+        "tilted".to_string()
+    }
+    /// Right-handed frame (u, v, n), u x v = n. Axis planes get (Y,Z), (Z,X), (X,Y).
+    pub fn frame(&self) -> ([f64; 3], [f64; 3]) {
+        let n = self.n;
+        let k = (0..3).min_by(|&a, &b| n[a].abs().partial_cmp(&n[b].abs()).unwrap()).unwrap();
+        // the axis after the normal's main axis, cyclically, so axis planes get the frames above
+        let main = (0..3).max_by(|&a, &b| n[a].abs().partial_cmp(&n[b].abs()).unwrap()).unwrap();
+        let r = if (n[main].abs() - 1.0).abs() < 1e-12 {
+            let mut r = [0.0; 3];
+            r[(main + 1) % 3] = 1.0;
+            r
+        } else {
+            let mut r = [0.0; 3];
+            r[k] = 1.0;
+            r
+        };
+        // u = r projected off n
+        let rn = dot(r, n);
+        let u = [r[0] - rn * n[0], r[1] - rn * n[1], r[2] - rn * n[2]];
+        let lu = norm(u);
+        let u = u.map(|x| x / lu);
+        let v = cross(n, u);
+        (u, v)
+    }
+    /// Point on the plane from section coordinates.
+    pub fn point(&self, s: f64, t: f64, h: f64) -> [f64; 3] {
+        let (u, v) = self.frame();
+        [0, 1, 2].map(|k| s * u[k] + t * v[k] + (self.d + h) * self.n[k])
+    }
+    /// Section coordinates (s, t, height above the plane) of a 3D point.
+    pub fn local(&self, p: [f64; 3]) -> [f64; 3] {
+        let (u, v) = self.frame();
+        [dot(p, u), dot(p, v), self.dist(p)]
+    }
+    /// Matrix mapping world to (u, v, n) coordinates.
+    pub fn to_local(&self) -> Mat3x4 {
+        let (u, v) = self.frame();
+        let n = self.n;
+        Mat3x4 { x: Vec3::new(u[0], v[0], n[0]), y: Vec3::new(u[1], v[1], n[1]), z: Vec3::new(u[2], v[2], n[2]), w: Vec3::new(0.0, 0.0, 0.0) }
+    }
+    /// Matrix mapping (u, v, n) coordinates back to world, shifted by `h` along n
+    /// from the plane (local z = 0 lands on the plane + h).
+    pub fn to_world(&self, h: f64) -> Mat3x4 {
+        let (u, v) = self.frame();
+        let n = self.n;
+        let o = [0, 1, 2].map(|k| (self.d + h) * n[k]);
+        Mat3x4 { x: Vec3::new(u[0], u[1], u[2]), y: Vec3::new(v[0], v[1], v[2]), z: Vec3::new(n[0], n[1], n[2]), w: Vec3::new(o[0], o[1], o[2]) }
+    }
+}
+
+/// Section heights kept around each cut, mm from the plane (negative = below).
+pub const SECTION_LEVELS: [f64; 18] = [-9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+/// Height of the "at the plane" sections, each side.
+pub const FACE_EPS: f64 = 0.02;
+
+/// Cross-sections of the parent solid around a cut, in the plane frame.
+pub struct Sections {
+    /// at the plane (just below; the cut face)
+    pub face: CrossSection,
+    /// (height, section) for SECTION_LEVELS
+    pub levels: Vec<(f64, CrossSection)>,
+}
+
+pub fn sections(m: &Manifold, p: &Plane) -> Sections {
+    let l = m.transform(&p.to_local());
+    let face = l.slice(p.d - FACE_EPS);
+    let levels = SECTION_LEVELS.iter().map(|&h| (h, l.slice(p.d + h))).collect();
+    Sections { face, levels }
 }
 
 /// Fits the box `bed` (W, D, H) in some axis-aligned orientation.
@@ -77,7 +180,7 @@ pub fn fits(size: [f64; 3], bed: [f64; 3]) -> bool {
 
 /// How much the part misses the bed: max over sorted extents of extent/bed,
 /// with the axis that needs cutting and how many pieces it needs along it.
-fn overflow(size: [f64; 3], bed: [f64; 3]) -> (f64, usize, usize) {
+pub fn overflow(size: [f64; 3], bed: [f64; 3]) -> (f64, usize, usize) {
     let mut ax = [0usize, 1, 2];
     ax.sort_by(|&a, &b| size[b].partial_cmp(&size[a]).unwrap());
     let mut b = bed;
@@ -98,23 +201,56 @@ fn overflow(size: [f64; 3], bed: [f64; 3]) -> (f64, usize, usize) {
 pub struct Cut {
     /// 1-based, in the order the cuts were made
     pub index: usize,
-    pub axis: char,
-    /// plane position along the axis, mm in scaled model coordinates
-    pub at_mm: f64,
-    /// node ids: the part that was cut, and its two halves (below, above)
+    pub axis: String,
+    pub plane: Plane,
+    /// node ids: the part that was cut, and its two halves (below = -n side, above = +n side)
     pub parent: usize,
     pub below: usize,
     pub above: usize,
+}
+
+/// BSP node: the root is the whole model; a cut node has two children.
+#[derive(Clone, Debug, Serialize)]
+pub struct Node {
+    pub parent: Option<usize>,
+    /// index into `Split::cuts` of the cut that split this node
+    pub cut: Option<usize>,
 }
 
 pub struct Split {
     /// final parts: (node id, solid)
     pub parts: Vec<(usize, Manifold)>,
     pub cuts: Vec<Cut>,
+    pub nodes: Vec<Node>,
+    /// sections around each cut (same order as `cuts`)
+    pub sections: Vec<Sections>,
     pub warnings: Vec<String>,
 }
 
-fn bbox(m: &Manifold) -> ([f64; 3], [f64; 3]) {
+impl Split {
+    /// Leaf containing point `p` under node `id` (follows the cut planes).
+    pub fn leaf_at(&self, mut id: usize, p: [f64; 3]) -> usize {
+        while let Some(c) = self.nodes[id].cut {
+            let cut = &self.cuts[c];
+            id = if cut.plane.dist(p) < 0.0 { cut.below } else { cut.above };
+        }
+        id
+    }
+    /// True if `id` is `anc` or below it.
+    pub fn descends(&self, mut id: usize, anc: usize) -> bool {
+        loop {
+            if id == anc {
+                return true;
+            }
+            match self.nodes[id].parent {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+}
+
+pub fn bbox(m: &Manifold) -> ([f64; 3], [f64; 3]) {
     let b = m.bounding_box();
     ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
 }
@@ -124,43 +260,62 @@ pub fn size_of(m: &Manifold) -> [f64; 3] {
     [0, 1, 2].map(|k| hi[k] - lo[k])
 }
 
-/// Split `solid` until every part fits `bed` (already shrunk by any margin).
-/// `log` gets one line per cut.
-pub fn split_axis(solid: &Manifold, engine: BooleanEngine, bed: [f64; 3], max_parts: usize, log: &mut dyn FnMut(String)) -> Result<Split, String> {
+/// Picks the plane for a part that does not fit.
+pub trait Chooser {
+    fn choose(&mut self, part: &Manifold, bed: [f64; 3]) -> Plane;
+}
+
+/// Fast first result: axis plane along the axis that misses the bed most, at
+/// floor(k/2)/k of the part's length (k = pieces needed along it).
+pub struct AxisChooser;
+
+impl Chooser for AxisChooser {
+    fn choose(&mut self, m: &Manifold, bed: [f64; 3]) -> Plane {
+        let (lo, hi) = bbox(m);
+        let (_, axis, k) = overflow(size_of(m), bed);
+        Plane::axis(axis, lo[axis] + (hi[axis] - lo[axis]) * (k / 2) as f64 / k as f64)
+    }
+}
+
+/// Split `solid` until every part fits `bed` (already shrunk by any margin),
+/// always cutting the part that misses the bed the most. `log` gets one line per cut.
+pub fn split(solid: &Manifold, bed: [f64; 3], max_parts: usize, chooser: &mut dyn Chooser, log: &mut dyn FnMut(String)) -> Result<Split, String> {
     let mut parts: Vec<(usize, Manifold)> = vec![(0, solid.clone())];
+    let mut nodes = vec![Node { parent: None, cut: None }];
     let mut cuts = vec![];
+    let mut secs = vec![];
     let mut warnings = vec![];
-    let mut next_id = 1;
     loop {
-        // part that misses the bed the most
-        let mut worst: Option<(usize, f64, usize, usize)> = None;
+        let mut worst: Option<(usize, f64)> = None;
         for (i, (_, m)) in parts.iter().enumerate() {
             let s = size_of(m);
             if fits(s, bed) {
                 continue;
             }
-            let (r, axis, k) = overflow(s, bed);
+            let (r, _, _) = overflow(s, bed);
             if worst.is_none_or(|w| r > w.1) {
-                worst = Some((i, r, axis, k));
+                worst = Some((i, r));
             }
         }
-        let Some((i, _, axis, k)) = worst else { break };
+        let Some((i, _)) = worst else { break };
         if parts.len() >= max_parts {
             return Err(format!("more than {max_parts} parts needed; use a smaller size or a bigger printer"));
         }
         let (id, m) = parts.swap_remove(i);
-        let (lo, hi) = bbox(&m);
-        // k pieces along the axis: cut so the halves take floor(k/2) and ceil(k/2) pieces
-        let at = lo[axis] + (hi[axis] - lo[axis]) * (k / 2) as f64 / k as f64;
-        let (below, above) = cut_axis(&m, engine, axis, at);
-        let name = ['X', 'Y', 'Z'][axis];
+        let plane = chooser.choose(&m, bed);
+        let (above, below) = m.split_by_plane(Vec3::new(plane.n[0], plane.n[1], plane.n[2]), plane.d);
+        let label = plane.label();
         if below.is_empty() || above.is_empty() {
-            return Err(format!("cut {name} = {at:.1} mm left an empty side (status {:?} / {:?})", below.status(), above.status()));
+            return Err(format!("cut {} ({label}) left an empty side (status {:?} / {:?})", cuts.len() + 1, below.status(), above.status()));
         }
-        let (b_id, a_id) = (next_id, next_id + 1);
-        next_id += 2;
-        log(format!("cut {} along {name} at {at:.1} mm: {} + {} triangles", cuts.len() + 1, below.num_tri(), above.num_tri()));
-        cuts.push(Cut { index: cuts.len() + 1, axis: name, at_mm: at, parent: id, below: b_id, above: a_id });
+        secs.push(sections(&m, &plane));
+        let (b_id, a_id) = (nodes.len(), nodes.len() + 1);
+        nodes[id].cut = Some(cuts.len());
+        nodes.push(Node { parent: Some(id), cut: None });
+        nodes.push(Node { parent: Some(id), cut: None });
+        let at = if label == "tilted" { format!("n ({:.3}, {:.3}, {:.3}) d {:.1}", plane.n[0], plane.n[1], plane.n[2], plane.d) } else { format!("{:.1} mm", plane.d) };
+        log(format!("cut {} {label} at {at}: {} + {} triangles", cuts.len() + 1, below.num_tri(), above.num_tri()));
+        cuts.push(Cut { index: cuts.len() + 1, axis: label, plane, parent: id, below: b_id, above: a_id });
         parts.push((b_id, below));
         parts.push((a_id, above));
     }
@@ -169,20 +324,7 @@ pub fn split_axis(solid: &Manifold, engine: BooleanEngine, bed: [f64; 3], max_pa
             warnings.push(format!("node {id}: kernel status {:?}", m.status()));
         }
     }
-    Ok(Split { parts, cuts, warnings })
-}
-
-/// (below, above) of the plane axis = at.
-pub fn cut_axis(m: &Manifold, engine: BooleanEngine, axis: usize, at: f64) -> (Manifold, Manifold) {
-    let (lo, hi) = bbox(m);
-    let pad = 1.0 + (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
-    let mut bmin = lo.map(|x| x - pad);
-    let mut bmax = hi.map(|x| x + pad);
-    bmax[axis] = at;
-    bmin[axis] = lo[axis] - pad;
-    let size = Vec3::new(bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]);
-    let cutter = Manifold::cube(size, false).translate(Vec3::new(bmin[0], bmin[1], bmin[2]));
-    (m.intersection_with_engine(&cutter, engine), m.difference_with_engine(&cutter, engine))
+    Ok(Split { parts, cuts, nodes, sections: secs, warnings })
 }
 
 #[cfg(test)]
@@ -198,12 +340,37 @@ mod tests {
     }
 
     #[test]
-    fn long_bar_three_parts() {
+    fn frames_right_handed() {
+        for p in [Plane::axis(0, 1.0), Plane::axis(1, 2.0), Plane::axis(2, 3.0), Plane::new([0.3, -0.5, 0.8], 4.0)] {
+            let (u, v) = p.frame();
+            let w = cross(u, v);
+            assert!((0..3).all(|k| (w[k] - p.n[k]).abs() < 1e-12));
+            let q = p.point(1.5, -2.0, 0.5);
+            let l = p.local(q);
+            assert!((l[0] - 1.5).abs() < 1e-9 && (l[1] + 2.0).abs() < 1e-9 && (l[2] - 0.5).abs() < 1e-9);
+        }
+        assert_eq!(Plane::axis(0, 0.0).frame(), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+        assert_eq!(Plane::axis(2, 0.0).frame(), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn long_bar_three_parts_and_sections() {
         let bar = Manifold::cube(Vec3::new(600.0, 40.0, 40.0), false);
-        let s = split_axis(&bar, BooleanEngine::Exact, [250.0, 250.0, 250.0], 50, &mut |_| {}).unwrap();
+        let s = split(&bar, [250.0, 250.0, 250.0], 50, &mut AxisChooser, &mut |_| {}).unwrap();
         assert_eq!(s.parts.len(), 3);
         let v: f64 = s.parts.iter().map(|(_, m)| m.volume()).sum();
         assert!((v - 600.0 * 1600.0).abs() < 1e-6);
         assert!(s.parts.iter().all(|(_, m)| fits(size_of(m), [250.0; 3])));
+        // the face section of each cut is the 40 x 40 bar section
+        for sec in &s.sections {
+            assert!((sec.face.area() - 1600.0).abs() < 1e-6, "{}", sec.face.area());
+            assert_eq!(sec.levels.len(), SECTION_LEVELS.len());
+        }
+        // leaf lookup
+        let c0 = &s.cuts[0];
+        let p = c0.plane.point(20.0, 20.0, -1.0);
+        let leaf = s.leaf_at(0, p);
+        assert!(s.parts.iter().any(|(id, _)| *id == leaf));
+        assert!(s.descends(leaf, c0.below));
     }
 }

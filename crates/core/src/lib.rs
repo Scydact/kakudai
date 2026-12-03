@@ -1,6 +1,7 @@
 //! kakudai core: load, repair, scale and split statue-like models into
 //! printer-bed-sized parts; write parts STL, plates 3MF and reports.
 
+pub mod connect;
 pub mod cut;
 pub mod load;
 pub mod mesh;
