@@ -248,6 +248,17 @@ connector placement), `parry3d` (Apache, queries), `meshopt` (MIT/Apache, simpli
 | Later | Car shells: connector bosses or lap joints, 3MF infill-percent modifier volumes at joints | 5 to 7 days |
 | M5 | Resin: hollowing, drain holes (last, per user). Done 2026-12-03, docs/M5.md | 5 to 7 days |
 
+### 9.1 Roadmap after user testing (requested 2026-12-03)
+| Item | Notes |
+|---|---|
+| View cube | Clickable cube in a corner of the 3D view: faces, edges and corners snap the camera. |
+| Peg shapes: square, hex | Round pegs print poorly on FDM and are weak in shear when stood upright. Add square and hex pegs (flats on the bed, keyed against rotation). |
+| Change model scale | Scale by factor or percent, not only by longest side. |
+| Tape measure | Click two points on the model in the 3D view and show the distance in mm. |
+
+Fixed from the same round: live brush cursor, ghosted parts were drawing solid and out of order
+when a part was selected, no highlight on the selected part.
+
 ## 10. Decisions
 - 2026-12-03: own repo `Scydact/kakudai`. Shared code: start with a one-time copy of the needed
   revit2print modules (faster start); extract a shared crate later only if both keep changing.

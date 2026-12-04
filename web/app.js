@@ -347,6 +347,8 @@ $("showbed").addEventListener("change", drawBed);
 function showParts(parts, report) {
   clearGroup(groups.model);
   clearGroup(groups.parts);
+  selected = -1;
+  selBox.visible = false;
   clearGroup(groups.pins);
   clearGroup(groups.planes);
   partMeshes = [];
@@ -406,6 +408,7 @@ function showParts(parts, report) {
 function applyExplode() {
   const k = +$("explode").value;
   for (const pm of partMeshes) pm.mesh.position.copy(pm.dir).multiplyScalar(k * 0.8);
+  if (selected >= 0) updateSelBox();
   for (const pin of groups.pins.children) {
     const [a, b] = pin.userData.parts;
     const off = new THREE.Vector3();
@@ -430,14 +433,43 @@ $("showplanes").addEventListener("change", applyToggles);
 $("fit").addEventListener("click", frame);
 
 let selected = -1;
+// Selected part: solid with a soft glow of its own colour and an outline box.
+// Others: ghosts. A depth-only pass first, so each ghost shows only its nearest
+// surface (no inner faces bleeding through). Changing `transparent` needs a
+// shader recompile (three.js forces alpha to 1 on opaque materials).
+const selBox = new THREE.Box3Helper(new THREE.Box3(), 0x2f6fde);
+selBox.visible = false;
+groups.parts.parent.add(selBox);
+const ghostDepth = new THREE.MeshBasicMaterial({ colorWrite: false, transparent: true });
+function setGhost(pm, ghost) {
+  const m = pm.mesh.material;
+  if (m.transparent !== ghost) m.needsUpdate = true;
+  m.transparent = ghost;
+  m.opacity = ghost ? 0.14 : 1;
+  m.depthWrite = !ghost;
+  pm.mesh.renderOrder = ghost ? 2 : 0;
+  if (ghost && !pm.depth) {
+    pm.depth = new THREE.Mesh(pm.mesh.geometry, ghostDepth);
+    pm.depth.renderOrder = 1;
+    pm.depth.raycast = () => {};
+    pm.mesh.add(pm.depth);
+  }
+  if (pm.depth) pm.depth.visible = ghost;
+}
+function updateSelBox() {
+  const pm = partMeshes[selected];
+  selBox.visible = !!pm;
+  if (pm) selBox.box.setFromObject(pm.mesh, true).expandByScalar(1);
+}
 function select(i) {
   selected = selected === i ? -1 : i;
   partMeshes.forEach((pm, j) => {
-    const on = selected < 0 || j === selected;
-    pm.mesh.material.transparent = !on;
-    pm.mesh.material.opacity = on ? 1 : 0.15;
-    pm.mesh.material.depthWrite = on;
+    setGhost(pm, selected >= 0 && j !== selected);
+    const m = pm.mesh.material;
+    m.emissive.set(j === selected ? m.color : 0x000000);
+    m.emissiveIntensity = j === selected ? 0.3 : 0;
   });
+  updateSelBox();
   document.querySelectorAll("#parts tr").forEach((tr, j) => tr.classList.toggle("sel", j === selected));
   $("addcut").disabled = !result || selected < 0 || busy;
   $("addcut").textContent = selected >= 0 && result ? `Add a cut to ${result.report.parts[selected].name}` : "Add a cut (select a part)";
@@ -452,6 +484,7 @@ renderer?.domElement.addEventListener("pointerup", (e) => {
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const hit = ray.intersectObjects(groups.parts.children)[0];
   if (hit) select(hit.object.userData.index);
+  else if (selected >= 0) select(selected); // empty space: clear the selection
 });
 
 // ---------- cut editor ----------
@@ -739,6 +772,7 @@ function clearPaint(msg) {
 }
 function setBrush(on) {
   brushOn = on;
+  if (!on) brushCursor.visible = false;
   $("brush").classList.toggle("on", on);
   $("view").classList.toggle("painting", on);
   if (on && +$("explode").value !== 0) {
@@ -749,11 +783,12 @@ function setBrush(on) {
 }
 $("brush").addEventListener("click", () => setBrush(!brushOn));
 $("clearpaint").addEventListener("click", () => clearPaint("Painted areas cleared."));
-function paintHit(e) {
+function paintHit(e, world) {
   const r = renderer.domElement.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const targets = groups.parts.children.length ? groups.parts.children : groups.model.children;
   const hit = ray.intersectObjects(targets)[0];
+  if (world) return hit ? hit.point.clone() : null;
   // parts may be exploded: paint in assembled coordinates
   return hit ? hit.point.clone().sub(hit.object.position) : null;
 }
@@ -765,11 +800,42 @@ renderer?.domElement.addEventListener("pointerdown", (e) => {
   controls.enabled = false;
   addPaint(p, +$("brushsize").value);
 });
+// live brush cursor: a sphere of the brush size where the next dab would land
+const cursorMats = {
+  avoid: new THREE.MeshBasicMaterial({ color: 0xd6453d, transparent: true, opacity: 0.25, depthWrite: false }),
+  prefer: new THREE.MeshBasicMaterial({ color: 0x2fae5b, transparent: true, opacity: 0.25, depthWrite: false }),
+};
+const brushCursor = new THREE.Group();
+const cursorBall = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), cursorMats.avoid);
+const cursorRing = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.35, depthTest: false }));
+cursorBall.renderOrder = cursorRing.renderOrder = 5;
+brushCursor.add(cursorBall, cursorRing);
+brushCursor.visible = false;
+scene.add(brushCursor);
+function moveCursor(e) {
+  const hit = brushOn && e ? paintHit(e, true) : null;
+  brushCursor.visible = !!hit;
+  if (!hit) return;
+  const mode = $("brushmode").value === "prefer" ? "prefer" : "avoid";
+  cursorBall.material = cursorMats[mode];
+  cursorRing.material.color.set(mode === "prefer" ? 0x2fae5b : 0xd6453d);
+  brushCursor.position.copy(hit);
+  brushCursor.scale.setScalar(+$("brushsize").value);
+}
+// one raycast per frame at most (big meshes)
+let cursorEv = null;
+function queueCursor(e) {
+  if (!brushOn) return;
+  if (!cursorEv) requestAnimationFrame(() => { moveCursor(cursorEv); cursorEv = null; });
+  cursorEv = e;
+}
 renderer?.domElement.addEventListener("pointermove", (e) => {
+  queueCursor(e);
   if (!painting) return;
   const p = paintHit(e);
   if (p) addPaint(p, +$("brushsize").value);
 });
+renderer?.domElement.addEventListener("pointerleave", () => { brushCursor.visible = false; });
 addEventListener("pointerup", () => {
   if (painting) {
     painting = false;
@@ -834,6 +900,8 @@ function onLoaded(m) {
   loaded = { name: m.name, info: m.info };
   result = null;
   clearGroup(groups.parts);
+  selected = -1;
+  selBox.visible = false;
   clearGroup(groups.pins);
   clearGroup(groups.planes);
   partMeshes = [];
