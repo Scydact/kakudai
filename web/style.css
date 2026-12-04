@@ -146,3 +146,12 @@ details summary { cursor: pointer; font-size: 12px; color: var(--muted); margin:
 button.on { background: #d6453d; border-color: #d6453d; color: #fff; }
 #brushmode { padding: 2px 4px; font-size: 12px; }
 #view.painting canvas { cursor: crosshair; }
+
+#measure.on { background: #2f6fde; border-color: #2f6fde; color: #fff; }
+#view.measuring canvas { cursor: crosshair; }
+#measurelabel {
+  position: absolute; transform: translate(-50%, -130%); pointer-events: none; white-space: nowrap;
+  background: #1d2430e6; color: #fff; font-size: 12px; line-height: 1.35; padding: 4px 8px; border-radius: 5px;
+}
+#measurelabel b { font-size: 14px; }
+#measurelabel span { opacity: 0.75; }

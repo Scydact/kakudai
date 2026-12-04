@@ -807,23 +807,40 @@ pub fn search(solid: &Manifold, bed: [f64; 3], max_parts: usize, s: &SearchSetti
                 let t_full = tick();
                 // cheap score in the context of this part alone
                 let cheap = |c: &Cand| s.w_part * (c.theta_a + c.theta_b) / ctx.theta0 + s.w_util * c.util_a.max(c.util_b) + s.w_seam * (c.seam + c.fut) + s.w_symmetry * c.sym + s.w_small * c.small + s.w_structure * c.stress;
-                c.sort_by(|a, b| cheap(a).partial_cmp(&cheap(b)).unwrap());
+                // progress: the bigger half needs fewer beds than the part. Cuts without it
+                // (slivers) rank after all others, else their tiny seams won the cheap
+                // ranking and filled the top_k: Spot at 773 mm shaved slivers off its hind
+                // legs until max_parts (Tested)
+                let progress = |c: &Cand| c.theta_a.max(c.theta_b) < part.theta - 1e-9;
+                c.sort_by(|a, b| (!progress(a), cheap(a)).partial_cmp(&(!progress(b), cheap(b))).unwrap());
                 // full terms for the best few, spread out
-                let mut full = vec![];
+                let mut full: Vec<(Cand, bool)> = vec![];
                 for cand in c.iter() {
                     if full.len() >= s.top_k {
                         break;
                     }
                     // diverse: skip planes close to an already chosen one
-                    if full.iter().any(|q: &Cand| plane_dist(&q.plane, &cand.plane, &part.man) < 0.05 * ctx.print_diag) {
+                    if full.iter().any(|(q, _)| plane_dist(&q.plane, &cand.plane, &part.man) < 0.05 * ctx.print_diag) {
                         continue;
                     }
                     let mut cc = cand.clone();
                     let frag = s.fragility && fragile(&ctx, &pm, &pvn, &cc.plane);
-                    cc.conn = Some(if frag { f64::INFINITY } else { connector_term(&ctx, &part.man, &cc.plane) });
+                    cc.conn = Some(connector_term(&ctx, &part.man, &cc.plane));
                     rep.candidates_full += 1;
-                    full.push(cc);
+                    full.push((cc, frag));
                 }
+                // Fragile planes are out, unless every plane that makes progress is
+                // fragile: then keep those rather than cut slivers
+                let ok_progress = full.iter().any(|(c, f)| !f && c.conn.unwrap().is_finite() && progress(c));
+                let mut full: Vec<Cand> = full
+                    .into_iter()
+                    .map(|(mut c, f)| {
+                        if f && (ok_progress || !progress(&c)) {
+                            c.conn = Some(f64::INFINITY);
+                        }
+                        c
+                    })
+                    .collect();
                 if full.iter().all(|c| !c.conn.unwrap().is_finite()) {
                     // nothing feasible: keep the cheapest anyway, connectors will fall back
                     if let Some(f) = full.first_mut() {

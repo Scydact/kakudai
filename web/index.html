@@ -42,7 +42,10 @@
   <aside id="settings">
     <section>
       <h2>Size</h2>
-      <label>Longest side (mm)<input id="size" type="number" min="1" step="1" placeholder="keep"></label>
+      <div class="row2">
+        <label>Longest side (mm)<input id="size" type="number" min="1" step="1" placeholder="keep"></label>
+        <label>or Scale (%)<input id="scalepct" type="number" min="0.1" step="any" placeholder="100" title="Scale after the file unit, in percent. Typing here clears Longest side."></label>
+      </div>
       <label>Up axis<select id="up">
         <option value="z">Z up</option><option value="y">Y up (common for scans, OBJ)</option><option value="x">X up</option>
         <option value="-z">Z down</option><option value="-y">Y down</option><option value="-x">X down</option>
@@ -103,6 +106,9 @@
       <label>Pin diameter<select id="pin">
         <option value="">auto (5, 4, 3, 1.75 mm)</option><option>5</option><option>4</option><option>3</option><option>1.75</option>
       </select></label>
+      <label>Peg shape<select id="pegshape" title="Square and hex print better on FDM: separate pins lie on a flat (stronger), holes get a corner on top (no support), and flats stop parts turning. Size is across flats.">
+        <option value="round">Round</option><option value="hex">Hex</option><option value="square">Square</option>
+      </select></label>
       <label>Clearance (mm)<input id="clearance" type="number" min="0" step="0.05" value="0.2"></label>
       <label class="check"><input id="shell" type="checkbox"> Thin shell (car body): lips + strong joints</label>
       <div class="row2">
@@ -129,7 +135,10 @@
       <select id="brushmode" title="What the paint means"><option value="avoid">Avoid cutting here</option><option value="prefer">Cut here</option></select>
       <label>Size <input id="brushsize" type="range" min="4" max="80" step="1" value="20"></label>
       <button id="clearpaint" class="ghost small" disabled>Clear</button>
+      <span class="sep"></span>
+      <button id="measure" class="small" title="Tape measure (M): click two points on the model. Esc clears.">Measure</button>
     </div>
+    <div id="measurelabel" hidden></div>
     <div id="busy" hidden><div class="spinner"></div><div id="busytext">Working…</div></div>
   </section>
 

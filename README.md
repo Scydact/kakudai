@@ -3,7 +3,8 @@
 Split large statue-like 3D models into printer-sized parts with connectors (pins, pegs), in Rust,
 for the browser (WASM), command line and desktop.
 
-Status: M4 (browser app). See `docs/M4.md`.
+Status: all milestones done; latest round in `docs/M6.md` (view cube, square/hex pegs, scale,
+tape measure, search fix).
 Earlier steps: See `docs/RESEARCH.md`, `docs/M0_BENCHMARK.md`, `docs/M1.md`,
 `docs/M2.md` (connectors), `docs/M3.md` (search) and `docs/ORIENT.md` (orientation crate).
 
@@ -26,7 +27,8 @@ cargo run --release -p kakudai -- printers bambu
 cargo run --release -p kakudai --features parallel -- split MODEL.stl --size 400   # multithreaded search
 ```
 Cuts are chosen by a Chopper-style beam search by default (`--fast` for even axis cuts).
-Connectors: dowel pins by default (`--connector plug|lip|none`, `--pin MM`); thin shells such as
+Connectors: dowel pins by default (`--connector plug|lip|none`, `--pin MM`, `--peg-shape
+round|square|hex`); thin shells such as
 car bodies: `--shell` (lap joint lips, 100% infill and 4 walls at joints in the project 3MF),
 see `docs/SHELLS.md`. Resin: `--hollow MM` (drain and vent holes where a cavity stays closed),
 see `docs/M5.md`.

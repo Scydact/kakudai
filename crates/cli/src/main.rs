@@ -1,6 +1,6 @@
 //! kakudai command line.
 
-use kakudai_core::connect::Kind;
+use kakudai_core::connect::{Kind, Shape};
 use kakudai_core::pipeline::{self, Settings};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -24,6 +24,8 @@ split options:
   --connector K        dowel (separate pins, default), plug (printed pegs), lip (lap joint
                        for thin shells such as car bodies) or none
   --pin MM             fixed pin diameter (default: 5, 4, 3 or 1.75 per face)
+  --peg-shape S        round (default), square or hex; size is across flats. Square
+                       and hex pins print lying on a flat, holes get a corner on top
   --clearance MM       radial hole clearance (default 0.2)
   --no-engrave         do not engrave part names on cut faces
   --joint-infill PCT   project 3MF: infill percent in a zone around each cut
@@ -101,6 +103,14 @@ fn split(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     Some("lip") => Kind::Lip,
                     Some("none") => Kind::None,
                     _ => return Err("--connector needs dowel, plug or none".into()),
+                }
+            }
+            "--peg-shape" => {
+                s.connectors.shape = match args.next().as_deref() {
+                    Some("round") => Shape::Round,
+                    Some("square") => Shape::Square,
+                    Some("hex") => Shape::Hex,
+                    _ => return Err("--peg-shape needs round, square or hex".into()),
                 }
             }
             "--pin" => s.connectors.diameter_mm = Some(num(args.next(), "--pin")?),

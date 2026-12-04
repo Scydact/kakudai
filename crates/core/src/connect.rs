@@ -33,10 +33,42 @@ pub enum Kind {
     None,
 }
 
+/// Cross-section of dowels, plugs and their holes. Square and hex print better on
+/// FDM: separate pins lie on a flat instead of standing up (layers across the
+/// shear plane are weak), holes keep a vertex pointing to world +Z so a hole
+/// running sideways needs no support, and the flats stop parts from turning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    #[default]
+    Round,
+    Square,
+    Hex,
+}
+
+impl Shape {
+    pub fn sides(self) -> usize {
+        match self {
+            Shape::Round => 0,
+            Shape::Square => 4,
+            Shape::Hex => 6,
+        }
+    }
+    /// circumradius / apothem (the size is measured across flats)
+    pub fn circ(self) -> f64 {
+        match self.sides() {
+            0 => 1.0,
+            n => 1.0 / (std::f64::consts::PI / n as f64).cos(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnSettings {
     pub kind: Kind,
+    /// dowel and plug cross-section; the diameter is measured across flats
+    pub shape: Shape,
     /// fixed pin diameter; None picks from `presets_mm` per island
     pub diameter_mm: Option<f64>,
     pub presets_mm: Vec<f64>,
@@ -67,6 +99,7 @@ impl Default for ConnSettings {
     fn default() -> Self {
         ConnSettings {
             kind: Kind::Dowel,
+            shape: Shape::Round,
             diameter_mm: None,
             presets_mm: vec![5.0, 4.0, 3.0, 1.75],
             clearance_mm: 0.2,
@@ -91,7 +124,11 @@ pub struct Connector {
     /// 1-based cut index
     pub cut: usize,
     pub kind: Kind,
+    pub shape: Shape,
+    /// diameter, or width across flats for square and hex
     pub diameter_mm: f64,
+    /// world direction from the centre to one corner of a square or hex profile
+    pub vertex_dir: [f64; 3],
     /// pin length (dowel) or peg height (plug)
     pub length_mm: f64,
     /// centre on the cut plane, mm
@@ -257,7 +294,7 @@ fn place_lips(sp: &Split, s: &ConnSettings) -> Placement {
             let at = p.point((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, 0.0);
             let below = sp.leaf_at(cut.below, p.point((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, -0.5));
             let above = sp.leaf_at(cut.above, p.point((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, 0.5));
-            out.connectors.push(Connector { cut: cut.index, kind: Kind::Lip, diameter_mm: w, length_mm: 2.0 * l, at, below, above });
+            out.connectors.push(Connector { cut: cut.index, kind: Kind::Lip, shape: Shape::Round, diameter_mm: w, vertex_dir: [0.0, 0.0, 1.0], length_mm: 2.0 * l, at, below, above });
             out.lips.push(Lip { cut: ci, solid, cutter });
         }
     }
@@ -412,11 +449,13 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
             let mut done = false;
             for &d in &sizes {
                 let g = geo(d, s);
+                // spacing and wall checks use the corner radius
+                let rc_hole = g.r_hole * s.shape.circ();
                 let reach_plug = if s.kind == Kind::Plug { g.depth + s.end_gap_mm } else { g.reach };
                 if reach_plug > reach_lim[0].min(reach_lim[1]) {
                     continue;
                 }
-                let shrink = g.r_hole + s.wall_mm;
+                let shrink = rc_hole + s.wall_mm;
                 let mut region = isl.offset(-shrink);
                 if region.is_empty() {
                     continue;
@@ -430,7 +469,7 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
                     .iter()
                     .filter_map(|(q, side)| {
                         let (h0, h1) = if *side < 0 { (-reach_plug, 0.0) } else { (0.0, reach_plug) };
-                        band(&p, q, h0, h1, g.r_hole + s.wall_mm, big)
+                        band(&p, q, h0, h1, rc_hole + s.wall_mm, big)
                     })
                     .collect();
                 if !bands.is_empty() {
@@ -472,7 +511,7 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
                 };
                 let clear = |x: f64, y: f64, placed: &[([f64; 3], [f64; 3], f64)]| {
                     let (a, b2) = seg(x, y);
-                    placed.iter().all(|(q0, q1, r)| seg_seg(a, b2, *q0, *q1) >= r + g.r_hole + s.wall_mm)
+                    placed.iter().all(|(q0, q1, r)| seg_seg(a, b2, *q0, *q1) >= r + rc_hole + s.wall_mm)
                 };
                 cand.retain(|&(x, y)| clear(x, y, &placed));
                 if cand.is_empty() {
@@ -484,7 +523,7 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
                 let (cx, cy) = (cx / cand.len() as f64, cy / cand.len() as f64);
                 let first = *cand.iter().max_by(|a, b| ((a.0 - cx).hypot(a.1 - cy)).partial_cmp(&(b.0 - cx).hypot(b.1 - cy)).unwrap()).unwrap();
                 let mut chosen = vec![first];
-                let min_gap = 2.0 * g.r_hole + 2.0 * s.wall_mm;
+                let min_gap = 2.0 * rc_hole + 2.0 * s.wall_mm;
                 while chosen.len() < want {
                     let best = cand.iter().map(|c| (c, chosen.iter().map(|q| (c.0 - q.0).hypot(c.1 - q.1)).fold(f64::INFINITY, f64::min))).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
                     match best {
@@ -500,9 +539,11 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
                     let below = sp.leaf_at(c.below, p.point(x, y, -FACE_EPS.max(0.5)));
                     let above = sp.leaf_at(c.above, p.point(x, y, 0.5));
                     let (a, b2) = seg(x, y);
-                    placed.push((a, b2, g.r_hole));
+                    placed.push((a, b2, rc_hole));
                     let length = if s.kind == Kind::Plug { g.depth } else { 2.0 * g.depth };
-                    out.connectors.push(Connector { cut: c.index, kind: s.kind, diameter_mm: d, length_mm: length, at, below, above });
+                    let phi = vertex_angle(&p, at);
+                    let vertex_dir = sub3(p.point(x + phi.cos(), y + phi.sin(), 0.0), at);
+                    out.connectors.push(Connector { cut: c.index, kind: s.kind, shape: s.shape, diameter_mm: d, vertex_dir, length_mm: length, at, below, above });
                 }
                 done = true;
                 break;
@@ -517,10 +558,55 @@ pub fn place(sp: &Split, s: &ConnSettings) -> Placement {
 
 const SEGS: i32 = 32;
 
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// In-plane angle (local frame of `p`) of the square or hex corner: towards world
+/// +Z, so a hole running sideways has a peak on top and prints without support
+/// when the part keeps its orientation. Cuts facing up use the local x axis.
+fn vertex_angle(p: &Plane, at: [f64; 3]) -> f64 {
+    let a = p.local(at);
+    let b = p.local([at[0], at[1], at[2] + 1.0]);
+    let (ux, uy) = (b[0] - a[0], b[1] - a[1]);
+    if ux.hypot(uy) < 0.1 { 0.0 } else { uy.atan2(ux) }
+}
+
+/// Regular polygon with apothem `a` (half the width across flats) and one
+/// corner at angle `phi`, centred on the origin.
+fn ngon(n: usize, a: f64, phi: f64) -> Polygons {
+    let r = a / (std::f64::consts::PI / n as f64).cos();
+    vec![(0..n).map(|k| {
+        let t = phi + std::f64::consts::TAU * k as f64 / n as f64;
+        Vec2::new(r * t.cos(), r * t.sin())
+    }).collect()]
+}
+
 /// Solid along the plane normal through local (x, y), from height h0 to h1,
-/// radius r0 at h0 and r1 at h1.
-fn post(p: &Plane, x: f64, y: f64, h0: f64, h1: f64, r0: f64, r1: f64) -> Manifold {
-    Manifold::cylinder(h1 - h0, r0, r1, SEGS).translate(Vec3::new(x, y, 0.0)).transform(&p.to_world(h0))
+/// size r0 at h0 and r1 at h1 (radius, or half the width across flats).
+#[allow(clippy::too_many_arguments)]
+fn post(p: &Plane, x: f64, y: f64, h0: f64, h1: f64, r0: f64, r1: f64, sh: Shape, phi: f64) -> Manifold {
+    let m = match sh.sides() {
+        0 => Manifold::cylinder(h1 - h0, r0, r1, SEGS),
+        n => Manifold::extrude(&ngon(n, r0, phi), h1 - h0, 0, 0.0, Vec2::new(r1 / r0, r1 / r0)),
+    };
+    m.translate(Vec3::new(x, y, 0.0)).transform(&p.to_world(h0))
+}
+
+/// A separate dowel pin of size `d` and length `len`, lying along +X from the
+/// origin on a flat (square, hex) or its side (round), on the bed at z = 0, y >= 0.
+fn pin_bar(d: f64, len: f64, sh: Shape) -> Manifold {
+    let a = d / 2.0;
+    match sh.sides() {
+        0 => Manifold::cylinder(len, a, a, SEGS).rotate(0.0, 90.0, 0.0).translate(Vec3::new(0.0, a, a)),
+        n => {
+            // flats at profile x = +-a turn into the bed and the top after the rotation
+            let phi = if n == 4 { 45f64.to_radians() } else { 30f64.to_radians() };
+            let m = Manifold::extrude(&ngon(n, a, phi), len, 0, 0.0, Vec2::new(1.0, 1.0)).rotate(0.0, 90.0, 0.0);
+            let (lo, _) = crate::cut::bbox(&m);
+            m.translate(Vec3::new(-lo[0], -lo[1], -lo[2]))
+        }
+    }
 }
 
 /// Booleans for one part: solids to add, holes to subtract, and the hole
@@ -545,19 +631,23 @@ pub fn geometry(sp: &Split, pl: &Placement, s: &ConnSettings) -> HashMap<usize, 
         let p = sp.cuts[c.cut - 1].plane;
         let l = p.local(c.at);
         let g = geo(c.diameter_mm, s);
+        let (sh, phi) = (c.shape, {
+            let v = p.local([c.at[0] + c.vertex_dir[0], c.at[1] + c.vertex_dir[1], c.at[2] + c.vertex_dir[2]]);
+            (v[1] - l[1]).atan2(v[0] - l[0])
+        });
         match c.kind {
             Kind::Dowel => {
                 // each side gets its half of the hole, slightly past the plane
                 let f = g.reach / (g.reach + 0.5);
-                hole(c.below, post(&p, l[0], l[1], -g.reach, 0.5, g.r_hole, g.r_hole), f);
-                hole(c.above, post(&p, l[0], l[1], -0.5, g.reach, g.r_hole, g.r_hole), f);
+                hole(c.below, post(&p, l[0], l[1], -g.reach, 0.5, g.r_hole, g.r_hole, sh, phi), f);
+                hole(c.above, post(&p, l[0], l[1], -0.5, g.reach, g.r_hole, g.r_hole, sh, phi), f);
             }
             Kind::Plug => {
                 let (r0, r1) = (c.diameter_mm / 2.0, c.diameter_mm / 2.0 * 0.8);
                 let k = (r1 - r0) / g.depth;
-                pegs.push((c.below, post(&p, l[0], l[1], -0.5, g.depth, r0 - 0.5 * k, r1)));
+                pegs.push((c.below, post(&p, l[0], l[1], -0.5, g.depth, r0 - 0.5 * k, r1, sh, phi)));
                 let hr = g.depth + s.end_gap_mm;
-                hole(c.above, post(&p, l[0], l[1], -0.5, hr, r0 + s.clearance_mm - 0.5 * k, r0 + s.clearance_mm + k * hr), hr / (hr + 0.5));
+                hole(c.above, post(&p, l[0], l[1], -0.5, hr, r0 + s.clearance_mm - 0.5 * k, r0 + s.clearance_mm + k * hr, sh, phi), hr / (hr + 0.5));
             }
             Kind::None | Kind::Lip => {}
         }
@@ -612,6 +702,7 @@ pub fn apply(m: &Manifold, add: &[Manifold], subtract: &[Manifold]) -> Manifold 
 /// All dowel pins, lying along X in rows, for one STL.
 pub fn pins(pl: &Placement) -> Option<Manifold> {
     let mut list: Vec<(f64, f64)> = pl.connectors.iter().filter(|c| c.kind == Kind::Dowel).map(|c| (c.diameter_mm, c.length_mm)).collect();
+    let sh = pl.connectors.iter().find(|c| c.kind == Kind::Dowel).map(|c| c.shape).unwrap_or_default();
     if list.is_empty() {
         return None;
     }
@@ -620,11 +711,11 @@ pub fn pins(pl: &Placement) -> Option<Manifold> {
     let mut parts = vec![];
     let mut y = 0.0;
     for row in list.chunks(per_row) {
-        let dmax = row.iter().map(|x| x.0).fold(0.0, f64::max);
+        let dmax = row.iter().map(|x| x.0).fold(0.0, f64::max) * sh.circ();
         let mut x = 0.0;
         for &(d, len) in row {
-            // cylinder along X, resting on the bed
-            parts.push(Manifold::cylinder(len, d / 2.0, d / 2.0, SEGS).rotate(0.0, 90.0, 0.0).translate(Vec3::new(x, y + d / 2.0, d / 2.0)));
+            // along X, resting on the bed (on a flat for square and hex)
+            parts.push(pin_bar(d, len, sh).translate(Vec3::new(x, y, 0.0)));
             x += len + 4.0;
         }
         y += dmax + 4.0;
@@ -648,7 +739,8 @@ pub fn coupon(pl: &Placement, s: &ConnSettings) -> Option<Manifold> {
     let mut y = 0.0;
     for d in ds {
         let g = geo(d, s);
-        let side = 2.0 * (g.r_hole + s.wall_mm) + 8.0;
+        let side = 2.0 * (g.r_hole * s.shape.circ() + s.wall_mm) + 8.0;
+        let (sh, phi) = (s.shape, std::f64::consts::FRAC_PI_2);
         let h = g.reach + 3.0;
         let block = Manifold::cube(Vec3::new(side, side, h), false);
         let top = Plane::axis(2, h);
@@ -657,13 +749,13 @@ pub fn coupon(pl: &Placement, s: &ConnSettings) -> Option<Manifold> {
             Kind::Plug => {
                 let (r0, r1) = (d / 2.0, d / 2.0 * 0.8);
                 let k = (r1 - r0) / g.depth;
-                let peg = post(&top, c, c, -0.5, g.depth, r0 - 0.5 * k, r1);
+                let peg = post(&top, c, c, -0.5, g.depth, r0 - 0.5 * k, r1, sh, phi);
                 let hr = g.depth + s.end_gap_mm;
-                let hole = post(&top, c, c, -hr, 0.5, r0 + s.clearance_mm + k * hr, r0 + s.clearance_mm - 0.5 * k);
+                let hole = post(&top, c, c, -hr, 0.5, r0 + s.clearance_mm + k * hr, r0 + s.clearance_mm - 0.5 * k, sh, phi);
                 (block.union(&peg), block.difference(&hole))
             }
             _ => {
-                let hole = post(&top, c, c, -g.reach, 0.5, g.r_hole, g.r_hole);
+                let hole = post(&top, c, c, -g.reach, 0.5, g.r_hole, g.r_hole, sh, phi);
                 let b = block.difference(&hole);
                 (b.clone(), b)
             }
@@ -672,7 +764,7 @@ pub fn coupon(pl: &Placement, s: &ConnSettings) -> Option<Manifold> {
         parts.push(b.translate(Vec3::new(side + 4.0, y, 0.0)));
         if s.kind == Kind::Dowel {
             let len = 2.0 * g.depth;
-            parts.push(Manifold::cylinder(len, d / 2.0, d / 2.0, SEGS).rotate(0.0, 90.0, 0.0).translate(Vec3::new(2.0 * side + 8.0, y + d / 2.0, d / 2.0)));
+            parts.push(pin_bar(d, len, sh).translate(Vec3::new(2.0 * side + 8.0, y, 0.0)));
         }
         y += side + 6.0;
     }
@@ -858,6 +950,35 @@ mod tests {
         let expect = pl.connectors.len() as f64 * std::f64::consts::PI * g.r_hole * g.r_hole * 2.0 * g.reach;
         assert!((removed / expect - 1.0).abs() < 0.02, "{removed} vs {expect}");
         assert!(pins(&pl).is_some() && coupon(&pl, &s).is_some());
+    }
+
+    #[test]
+    fn hex_and_square_holes() {
+        // the bar is cut across X (vertical cut planes): corners point to world +Z
+        let bar = Manifold::cube(Vec3::new(600.0, 40.0, 40.0), false);
+        let sp = cut::split(&bar, [250.0; 3], 50, &mut AxisChooser::default(), &mut |_| {}).unwrap();
+        for (shape, n) in [(Shape::Hex, 6.0), (Shape::Square, 4.0)] {
+            let s = ConnSettings { shape, ..Default::default() };
+            let pl = place(&sp, &s);
+            assert!(pl.warnings.is_empty(), "{:?}", pl.warnings);
+            assert!(pl.connectors.iter().all(|k| k.shape == shape && k.vertex_dir[2] > 0.999), "{:?}", pl.connectors);
+            let ops = geometry(&sp, &pl, &s);
+            let mut removed = 0.0;
+            for (id, m) in &sp.parts {
+                let a = &ops[id];
+                let r = apply(m, &a.add, &a.sub);
+                assert_eq!(r.decompose().len(), 1);
+                removed += m.volume() - r.volume();
+            }
+            // regular n-gon with apothem a: area n a^2 tan(pi/n)
+            let g = geo(5.0, &s);
+            let area = n * g.r_hole * g.r_hole * (std::f64::consts::PI / n).tan();
+            let expect = pl.connectors.len() as f64 * area * 2.0 * g.reach;
+            assert!((removed / expect - 1.0).abs() < 0.01, "{shape:?}: {removed} vs {expect}");
+            // separate pins lie on a flat: height = size across flats
+            let (lo, hi) = crate::cut::bbox(&pins(&pl).unwrap());
+            assert!(lo[2].abs() < 1e-6 && (hi[2] - 5.0).abs() < 1e-6, "{shape:?} {lo:?} {hi:?}");
+        }
     }
 
     #[test]

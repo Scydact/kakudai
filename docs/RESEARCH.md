@@ -248,7 +248,7 @@ connector placement), `parry3d` (Apache, queries), `meshopt` (MIT/Apache, simpli
 | Later | Car shells: connector bosses or lap joints, 3MF infill-percent modifier volumes at joints | 5 to 7 days |
 | M5 | Resin: hollowing, drain holes (last, per user). Done 2026-12-03, docs/M5.md | 5 to 7 days |
 
-### 9.1 Roadmap after user testing (requested 2026-12-03)
+### 9.1 Roadmap after user testing (requested 2026-12-03; all four done, docs/M6.md)
 | Item | Notes |
 |---|---|
 | View cube | Clickable cube in a corner of the 3D view: faces, edges and corners snap the camera. |

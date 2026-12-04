@@ -5,6 +5,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
+import { makeViewCube } from "./viewcube.js";
 
 const $ = (id) => document.getElementById(id);
 const COLORS = [0xe65a46, 0x468cdc, 0x5ab45a, 0xdcaa32, 0xa064c8, 0x3cbebe, 0xf082aa, 0x826e50, 0x78a028, 0x5a5aaa];
@@ -88,7 +89,7 @@ const fmt = (x, d = 0) => Number(x).toFixed(d);
 
 // ---------- settings ----------
 const WEIGHTS = ["w_part", "w_seam", "w_symmetry", "w_connector", "w_small", "w_structure"];
-const FIELDS = [...WEIGHTS, "size", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon", "hollow", "wall", "drain"];
+const FIELDS = [...WEIGHTS, "size", "scalepct", "up", "units", "printer", "custombed", "bedw", "bedd", "bedh", "margin", "mode", "beam", "kind", "pegshape", "pin", "clearance", "shell", "jinfill", "jwalls", "engrave", "coupon", "hollow", "wall", "drain"];
 function saveSettings() {
   const o = {};
   for (const f of FIELDS) {
@@ -140,6 +141,8 @@ $("shell").addEventListener("change", () => {
   }
   saveSettings();
 });
+$("size").addEventListener("input", () => { if ($("size").value) $("scalepct").value = ""; });
+$("scalepct").addEventListener("input", () => { if ($("scalepct").value) $("size").value = ""; });
 for (const f of FIELDS) {
   $(f).addEventListener("change", () => {
     $("bedrow").hidden = !$("custombed").checked;
@@ -166,6 +169,8 @@ function settingsJson() {
   const s = JSON.parse(JSON.stringify(defaults));
   const size = parseFloat($("size").value);
   s.size_mm = size > 0 ? size : null;
+  const pct = parseFloat($("scalepct").value);
+  s.scale = !(size > 0) && pct > 0 ? pct / 100 : null;
   s.units = $("units").value || null;
   s.up = $("up").value || "z";
   s.protect = paint.map((p) => ({ center: p.c, radius: p.r, weight: p.w }));
@@ -181,6 +186,7 @@ function settingsJson() {
   s.search.beam_width = Math.max(1, parseInt($("beam").value) || 4);
   for (const w of WEIGHTS) s.search[w] = parseFloat($(w).value);
   s.connectors.kind = $("kind").value;
+  s.connectors.shape = $("pegshape").value || "round";
   s.connectors.diameter_mm = $("pin").value ? parseFloat($("pin").value) : null;
   s.connectors.clearance_mm = parseFloat($("clearance").value) || 0;
   s.connectors.engrave = $("engrave").checked;
@@ -237,13 +243,17 @@ function resize() {
   camera.updateProjectionMatrix();
 }
 new ResizeObserver(resize).observe(holder);
+const frameHooks = []; // per-frame updates of tools defined further down
 function loop() {
   if (!renderer) return;
   requestAnimationFrame(loop);
-  controls.update();
+  if (!viewCube || !viewCube.busy()) controls.update();
   renderer.setClearColor(themeColors().bg);
   renderer.render(scene, camera);
+  for (const f of frameHooks) f();
+  if (viewCube) viewCube.render();
 }
+const viewCube = renderer ? makeViewCube(renderer, camera, controls, holder, () => matchMedia("(prefers-color-scheme: dark)").matches) : null;
 resize();
 loop();
 
@@ -289,7 +299,8 @@ function modelScale() {
   const size = parseFloat($("size").value);
   if (size > 0) return size / longest;
   const unit = { mm: 1, cm: 10, m: 1000, in: 25.4, ft: 304.8 }[$("units").value] || info.unit_mm || 1;
-  return unit;
+  const pct = parseFloat($("scalepct").value);
+  return unit * (pct > 0 ? pct / 100 : 1);
 }
 // same axis turns as Mesh::set_up in the Rust core
 const UP = {
@@ -323,7 +334,10 @@ function showModel() {
   groups.model.add(meshFrom(pos, rawModel.indices, 0xb9c0cc));
   const size = [0, 1, 2].map((k) => mx[k] - mn[k]);
   modelBox = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(...size));
-  $("modelinfo").textContent = `${loaded.info.triangles.toLocaleString()} triangles, ${fmt(size[0])} x ${fmt(size[1])} x ${fmt(size[2])} mm`;
+  // scale relative to the file at its unit, so "Longest side" shows its percent too
+  const unit = { mm: 1, cm: 10, m: 1000, in: 25.4, ft: 304.8 }[$("units").value] || loaded.info.unit_mm || 1;
+  const pct = (s / unit) * 100;
+  $("modelinfo").textContent = `${loaded.info.triangles.toLocaleString()} triangles, ${fmt(size[0])} x ${fmt(size[1])} x ${fmt(size[2])} mm` + (Math.abs(pct - 100) > 0.05 ? ` (${fmt(pct, pct < 10 ? 2 : 1)}% of the file)` : "");
   drawBed();
 }
 
@@ -375,9 +389,17 @@ function showParts(parts, report) {
     const cut = report.cuts[c.cut - 1];
     const n = new THREE.Vector3(...cut.plane.n);
     const len = c.length_mm;
-    const geo = new THREE.CylinderGeometry(c.diameter_mm / 2, c.diameter_mm / 2, len, 20);
-    const pin = new THREE.Mesh(geo, pinMat);
-    pin.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+    // round, or square / hex with the size across flats and a corner along vertex_dir
+    const sides = { square: 4, hex: 6 }[c.shape] || 0;
+    const rc = sides ? c.diameter_mm / 2 / Math.cos(Math.PI / sides) : c.diameter_mm / 2;
+    const geo = new THREE.CylinderGeometry(rc, rc, len, sides || 20);
+    if (sides) geo.computeVertexNormals();
+    const pin = new THREE.Mesh(sides ? toCreasedNormals(geo, 0.5) : geo, pinMat);
+    if (sides) {
+      // CylinderGeometry puts its first corner on local +Z
+      const vz = new THREE.Vector3(...c.vertex_dir).normalize();
+      pin.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3().crossVectors(n, vz), n, vz));
+    } else pin.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
     const at = new THREE.Vector3(...c.at);
     // dowels are centred on the plane, plugs stand on it
     pin.userData.base = c.kind === "plug" ? at.clone().addScaledVector(n, len / 2) : at;
@@ -479,7 +501,7 @@ const ray = new THREE.Raycaster();
 let downAt = null;
 renderer?.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
 renderer?.domElement.addEventListener("pointerup", (e) => {
-  if (brushOn || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
+  if (brushOn || measureOn || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
   const r = renderer.domElement.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const hit = ray.intersectObjects(groups.parts.children)[0];
@@ -738,7 +760,10 @@ $("resplit").addEventListener("click", () => {
   worker.postMessage({ cmd: "split", settings: s });
 });
 addEventListener("keydown", (e) => {
-  if (e.key === "Escape") focusCut(-1);
+  if (e.key === "Escape") {
+    focusCut(-1);
+    if (measureOn) clearMeasure();
+  }
 });
 
 // ---------- protect brush (Chopper: user-painted seam penalty) ----------
@@ -772,6 +797,7 @@ function clearPaint(msg) {
 }
 function setBrush(on) {
   brushOn = on;
+  if (on && measureOn) setMeasure(false);
   if (!on) brushCursor.visible = false;
   $("brush").classList.toggle("on", on);
   $("view").classList.toggle("painting", on);
@@ -844,6 +870,94 @@ addEventListener("pointerup", () => {
     status(`Painted: ${nAvoid} avoid, ${paint.length - nAvoid} prefer. The next split follows them.`);
   }
 });
+
+// ---------- tape measure ----------
+// Click two points on the visible surface; shows the straight distance and its
+// X, Y, Z parts in mm. A third click starts a new measurement.
+let measureOn = false;
+let mPts = [];
+const mGroup = new THREE.Group();
+mGroup.renderOrder = 6;
+scene.add(mGroup);
+const mDotMat = new THREE.MeshBasicMaterial({ color: 0x2f6fde, depthTest: false, transparent: true });
+const mLineMat = new THREE.LineBasicMaterial({ color: 0x2f6fde, depthTest: false, transparent: true });
+const mHover = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), new THREE.MeshBasicMaterial({ color: 0x2f6fde, depthTest: false, transparent: true, opacity: 0.5 }));
+mHover.renderOrder = 7;
+mHover.visible = false;
+scene.add(mHover);
+let mLine = null;
+function surfaceHit(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  const targets = groups.parts.children.length ? groups.parts.children : groups.model.children;
+  const hit = ray.intersectObjects(targets)[0];
+  return hit ? hit.point.clone() : null;
+}
+function clearMeasure() {
+  mPts = [];
+  for (const c of [...mGroup.children]) { mGroup.remove(c); if (c.geometry) c.geometry.dispose(); }
+  mLine = null;
+  $("measurelabel").hidden = true;
+}
+function addMeasurePoint(p) {
+  if (mPts.length === 2) clearMeasure();
+  mPts.push(p);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), mDotMat);
+  dot.position.copy(p);
+  dot.renderOrder = 7;
+  mGroup.add(dot);
+  if (mPts.length === 2) {
+    mLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(mPts), mLineMat);
+    mLine.renderOrder = 6;
+    mGroup.add(mLine);
+    const d = mPts[1].clone().sub(mPts[0]);
+    const prec = d.length() < 100 ? 1 : 0;
+    $("measurelabel").innerHTML = `<b>${fmt(d.length(), prec)} mm</b><br><span>X ${fmt(Math.abs(d.x), prec)} · Y ${fmt(Math.abs(d.y), prec)} · Z ${fmt(Math.abs(d.z), prec)}</span>`;
+    $("measurelabel").hidden = false;
+    status(`Distance ${fmt(d.length(), 1)} mm` + (+$("explode").value > 0 ? " (on the exploded view: parts are moved apart)" : ""));
+  }
+}
+// keep dots a constant size on screen and the label on the line's middle
+function updateMeasure() {
+  const k = camera.position.distanceTo(controls.target) * 0.006;
+  for (const c of mGroup.children) if (c.isMesh) c.scale.setScalar(k);
+  mHover.scale.setScalar(k);
+  if (mPts.length === 2 && !$("measurelabel").hidden) {
+    const mid = mPts[0].clone().add(mPts[1]).multiplyScalar(0.5).project(camera);
+    const el = $("measurelabel");
+    el.style.left = `${((mid.x + 1) / 2) * holder.clientWidth}px`;
+    el.style.top = `${((1 - mid.y) / 2) * holder.clientHeight}px`;
+    el.style.visibility = mid.z < 1 ? "visible" : "hidden";
+  }
+}
+function setMeasure(on) {
+  measureOn = on;
+  if (on && brushOn) setBrush(false);
+  $("measure").classList.toggle("on", on);
+  $("view").classList.toggle("measuring", on);
+  mHover.visible = false;
+  if (!on) clearMeasure();
+  else status("Measure: click two points on the model.");
+}
+$("measure").addEventListener("click", () => setMeasure(!measureOn));
+let mDown = null;
+renderer?.domElement.addEventListener("pointerdown", (e) => { if (measureOn && e.button === 0) mDown = [e.clientX, e.clientY]; });
+renderer?.domElement.addEventListener("pointerup", (e) => {
+  if (!measureOn || !mDown) return;
+  const moved = Math.hypot(e.clientX - mDown[0], e.clientY - mDown[1]);
+  mDown = null;
+  if (moved > 4) return; // that was an orbit drag
+  const p = surfaceHit(e);
+  if (p) addMeasurePoint(p);
+});
+let mEv = null;
+renderer?.domElement.addEventListener("pointermove", (e) => {
+  if (!measureOn) return;
+  if (!mEv) requestAnimationFrame(() => { const p = surfaceHit(mEv); mHover.visible = !!p; if (p) mHover.position.copy(p); mEv = null; });
+  mEv = e;
+});
+renderer?.domElement.addEventListener("pointerleave", () => { mHover.visible = false; });
+frameHooks.push(updateMeasure);
 
 // ---------- results ----------
 function showReport(rep, seconds) {
@@ -1003,8 +1117,9 @@ addEventListener("keydown", (e) => {
   else if (k === "s") $("split").click();
   else if (k === "f") frame();
   else if (k === "b") setBrush(!brushOn);
+  else if (k === "m") setMeasure(!measureOn);
   else if (k === "e") { $("explode").value = +$("explode").value > 0 ? 0 : 0.6; applyExplode(); applyToggles(); }
 });
 
 // for automated checks (scene contents without WebGL)
-window.kakudai = { scene, groups, camera, editedPlane, cuts: () => cutsState, buildPlan, select: (i) => select(i), addPaint: (x, y, z, r, mode) => addPaint(new THREE.Vector3(x, y, z), r, mode), paint: () => paint, report: () => result && result.report };
+window.kakudai = { viewCube, addMeasurePoint, setMeasure, scene, groups, camera, editedPlane, cuts: () => cutsState, buildPlan, select: (i) => select(i), addPaint: (x, y, z, r, mode) => addPaint(new THREE.Vector3(x, y, z), r, mode), paint: () => paint, report: () => result && result.report };
